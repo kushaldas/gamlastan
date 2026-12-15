@@ -12,9 +12,10 @@ keywords = ["saml", "actix-web", "sso", "identity"]
 categories = ["authentication", "web-programming"]
 
 [dependencies]
+base64.workspace = true
 gamlastan = { workspace = true }
 actix-web = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

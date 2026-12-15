@@ -7,6 +7,36 @@ where needed to correct protocol handling.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-16
+
+### Post-quantum release
+
+- Add nine pure PQ signature algorithms with W3C-style and xmlsec URI variants,
+  plus SHA3-256/384/512 reference digests. These are public enum additions.
+- Add explicit PQ-only and combined verification policies. Default and custom
+  exact-URI policies retain their behavior; deployment-profile allowlists do
+  not expand automatically.
+- Derive software defaults from one active private key, reject incompatible
+  overrides, and accept equivalent injected-signer URI aliases. Empty software
+  signers now fail default-method resolution instead of claiming RSA-SHA256.
+- Try all compatible trusted Redirect rollover keys. Reject unsupported PQ
+  context parameters before backend verification.
+- Add checked Actix signing-context constructors and finite configured
+  metadata capability generation.
+- Update the XML security stack to Bergshamra 0.12.3 (streaming C14N and
+  pipelined digest verification, local-name ID matching hardening, KeyInfo
+  placeholder fixes), Uppsala 0.12.3, Kryptering 0.8.3 (fixing RustCrypto
+  ECDSA P-521 signing/verification with `ecdsa 0.17.1` and `p521 0.14.1`,
+  stable `slh-dsa 0.2.0` and `rsa 0.10.0`), and transitive `tsp-ltv 0.7.2`
+  (PQ certificate trust and `curve25519-dalek 5.1.0`). Refresh the workspace
+  lockfile (`actix-web 4.23.1`, `actix-http 3.23.0`, `rustls 0.23.49`,
+  `serde 1.0.230`, `tokio 1.54.2`, `rand 0.10.5`, `env_logger 0.11.13`),
+  eliminating legacy RustCrypto trait duplicates (`digest 0.10`, `cipher 0.4`,
+  `rand_core 0.6`, `signature 2.2`, `generic-array 0.14.7`) and aligning audit
+  CI with the remaining reviewed exceptions.
+- Add committed PQ fixtures and a pinned, locked pyFF interoperability harness
+  supporting stable Python 3.15. See `docs/post-quantum.md` for migration.
+
 ### Added
 
 - `crypto::TransformPolicy` and `crypto::ReferenceUris`, with
@@ -40,6 +70,15 @@ where needed to correct protocol handling.
 
 ### Changed
 
+- **Breaking (`jiff` replaces `chrono`):** replace the unmaintained `chrono`
+  dependency (`RUSTSEC-2026-0543`) with `jiff` (`1.x`, matching `tsp-ltv`)
+  across `gamlastan`, `gamlastan-actix`, `gamlastan-mdq`, `example-idp`, and
+  `spid-sp-test`. Public timestamps now use `jiff::Timestamp` (instead of
+  `chrono::DateTime<chrono::Utc>`) and policy/lifetime durations use
+  `jiff::SignedDuration` (instead of `chrono::TimeDelta` / `chrono::Duration`).
+  Overflow-clamped wire instants now saturate at `9999-12-30T22:00:00Z` (the
+  last whole-second instant `jiff::Timestamp` represents). `chrono`,
+  `iana-time-zone`, and the `RUSTSEC-2026-0543` audit exception are removed.
 - **Signature verification is stricter by default.** `SamlVerifier` now refuses
   a signature whose `Reference` uses a transform outside the SAML profile
   (for example an XPath filter, which can narrow what is signed while the

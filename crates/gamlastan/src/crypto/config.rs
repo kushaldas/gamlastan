@@ -96,6 +96,33 @@ impl Default for AlgorithmPolicy {
 }
 
 impl AlgorithmPolicy {
+    /// Accept only the nine supported PQ signatures under either URI spelling.
+    /// Reference digests may use SHA-256/384/512 or SHA3-256/384/512.
+    pub fn post_quantum_only() -> Self {
+        use super::algorithms::{DigestMethod, SignatureMethod};
+        Self::allow_only(
+            SignatureMethod::all()
+                .iter()
+                .copied()
+                .filter(|m| m.is_post_quantum())
+                .map(SignatureMethod::uri),
+            DigestMethod::all().iter().copied().map(DigestMethod::uri),
+        )
+    }
+
+    /// Explicit migration policy permitting strong classical and PQ signatures.
+    /// The default policy remains classical-only.
+    pub fn classical_and_post_quantum() -> Self {
+        use super::algorithms::{DigestMethod, SignatureMethod};
+        Self::allow_only(
+            SignatureMethod::all()
+                .iter()
+                .copied()
+                .map(SignatureMethod::uri),
+            DigestMethod::all().iter().copied().map(DigestMethod::uri),
+        )
+    }
+
     /// Construct the secure default SAML algorithm policy.
     pub fn new() -> Self {
         Self::default()

@@ -2,7 +2,7 @@
 //
 // Per saml-metadata-2.0-os Section 2.5
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::extensions::{Extensions, ExtensionsRef};
 use super::key_descriptor::{KeyDescriptor, KeyDescriptorRef};
@@ -18,7 +18,7 @@ pub struct AffiliationDescriptorRef<'a> {
     /// Optional ID attribute.
     pub id: Option<&'a str>,
     /// Optional valid-until datetime.
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
     /// Optional cache duration (ISO 8601 duration string).
     pub cache_duration: Option<&'a str>,
     /// Whether this descriptor has a signature.
@@ -59,7 +59,7 @@ pub struct AffiliationDescriptor {
     /// Optional ID attribute.
     pub id: Option<String>,
     /// Optional valid-until datetime.
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
     /// Optional cache duration (ISO 8601 duration string).
     pub cache_duration: Option<String>,
     /// Whether this descriptor has a signature.

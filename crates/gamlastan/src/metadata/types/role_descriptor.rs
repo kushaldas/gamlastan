@@ -5,7 +5,7 @@
 // RoleDescriptorBase is the abstract base for all role descriptors.
 // SsoDescriptorBase extends it with SSO-specific elements.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::contact::{ContactPerson, ContactPersonRef};
 use super::endpoint::{Endpoint, EndpointRef, IndexedEndpoint, IndexedEndpointRef};
@@ -22,7 +22,7 @@ pub struct RoleDescriptorBaseRef<'a> {
     /// Optional ID.
     pub id: Option<&'a str>,
     /// Optional valid-until datetime.
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
     /// Optional cache duration (ISO 8601 duration string).
     pub cache_duration: Option<&'a str>,
     /// Supported protocol URIs (space-separated in XML, required).
@@ -66,7 +66,7 @@ pub struct RoleDescriptorBase {
     /// Optional ID.
     pub id: Option<String>,
     /// Optional valid-until datetime.
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
     /// Optional cache duration (ISO 8601 duration string).
     pub cache_duration: Option<String>,
     /// Supported protocol URIs (required, at least one).

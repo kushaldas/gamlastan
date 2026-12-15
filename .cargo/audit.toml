@@ -4,7 +4,7 @@
 [advisories]
 ignore = [
     # RUSTSEC-2026-0258 — h2 0.3.27 permits unbounded empty DATA frames,
-    # potentially exhausting memory. Actix HTTP 3.21 still depends on h2 0.3;
+    # potentially exhausting memory. Actix HTTP 3.23 still depends on h2 0.3;
     # retain HTTP/2 support until Actix can use the patched h2 0.4.16+ line.
     # Re-evaluate this exception when Actix updates its h2 dependency.
     "RUSTSEC-2026-0258",
@@ -12,15 +12,8 @@ ignore = [
     # RUSTSEC-2026-0594 — cookie 0.16.2 can repeat private-cookie nonces in a
     # process that forks. Only applications that fork() and then seal private
     # (encrypted) cookies are affected. gamlastan sets one plain, host-only
-    # cookie, uses no private or signed jar and never forks. The patched
-    # cookie (>=0.18.3) is not reachable: actix-web 4.20 still requires
-    # cookie 0.16. Re-evaluate when actix-web moves to a patched cookie.
+    # cookie, uses no private or signed jar and never forks. Actix Web 4.23
+    # still enables cookie 0.16 in its default features; re-evaluate when
+    # Actix defaults to cookie 0.18+.
     "RUSTSEC-2026-0594",
-
-    # RUSTSEC-2026-0543 — chrono is unmaintained (no vulnerability, no patched
-    # version). It is in gamlastan's public API (DateTime<Utc>), in pygamlastan
-    # and tunnelbana, and in tsp-ltv (via bergshamra-keys), so it can only be
-    # replaced in a coordinated, breaking release across those crates. Ignored
-    # until tsp-ltv and the other dependents can move together.
-    "RUSTSEC-2026-0543",
 ]

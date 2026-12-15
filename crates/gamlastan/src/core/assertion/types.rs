@@ -3,7 +3,7 @@
 // Per Errata:
 // - E26: Multiple assertions allowed, all from same IdP
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::attribute::{AttributeStatement, AttributeStatementRef};
 use super::authn::{AuthnStatement, AuthnStatementRef};
@@ -19,7 +19,7 @@ pub struct AssertionRef<'a> {
     /// Unique identifier for the assertion (xs:ID).
     pub id: &'a str,
     /// Time the assertion was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// SAML version (always 2.0).
     pub version: SamlVersion,
     /// The assertion issuer.
@@ -74,7 +74,7 @@ pub struct Assertion {
     /// Unique identifier for the assertion (xs:ID).
     pub id: String,
     /// Time the assertion was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// SAML version (always 2.0).
     pub version: SamlVersion,
     /// The assertion issuer.
@@ -173,11 +173,10 @@ mod tests {
         SubjectConfirmationDataRef, SubjectConfirmationRef, SubjectRef,
     };
     use crate::core::constants::*;
-    use chrono::Utc;
 
     #[test]
     fn test_assertion_ref_to_owned() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let assertion_ref = AssertionRef {
             id: "_assertion_123",
             issue_instant: now,

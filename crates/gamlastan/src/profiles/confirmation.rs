@@ -6,7 +6,7 @@
 // - Holder-of-Key (urn:oasis:names:tc:SAML:2.0:cm:holder-of-key)
 // - Sender-Vouches (urn:oasis:names:tc:SAML:2.0:cm:sender-vouches)
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::core::assertion::subject::{SubjectConfirmation, SubjectConfirmationData};
 use crate::core::constants;
@@ -32,7 +32,7 @@ pub struct BearerValidationParams<'a> {
     /// The InResponseTo value from the request (None for unsolicited).
     pub in_response_to: Option<&'a str>,
     /// The current time.
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
     /// Clock skew tolerance in seconds (E92).
     pub clock_skew_seconds: u64,
     /// Whether to verify Address attribute against client IP.
@@ -102,8 +102,10 @@ pub fn validate_bearer(
     // NotOnOrAfter MUST be present and not expired
     match data.not_on_or_after {
         Some(not_on_or_after) => {
-            let skew = chrono::TimeDelta::seconds(params.clock_skew_seconds as i64);
-            if params.now - skew >= not_on_or_after {
+            let skew = SignedDuration::from_secs(
+                i64::try_from(params.clock_skew_seconds).unwrap_or(i64::MAX),
+            );
+            if params.now.checked_sub(skew).unwrap_or(Timestamp::MIN) >= not_on_or_after {
                 return ConfirmationResult {
                     method: constants::CM_BEARER.to_string(),
                     valid: false,
@@ -125,8 +127,9 @@ pub fn validate_bearer(
 
     // NotBefore (if present) must not be violated
     if let Some(not_before) = data.not_before {
-        let skew = chrono::TimeDelta::seconds(params.clock_skew_seconds as i64);
-        if params.now + skew < not_before {
+        let skew =
+            SignedDuration::from_secs(i64::try_from(params.clock_skew_seconds).unwrap_or(i64::MAX));
+        if params.now.checked_add(skew).unwrap_or(Timestamp::MAX) < not_before {
             return ConfirmationResult {
                 method: constants::CM_BEARER.to_string(),
                 valid: false,
@@ -193,7 +196,7 @@ pub fn validate_bearer(
 /// Used by IdP when constructing assertions for Web Browser SSO.
 pub fn build_bearer_confirmation(
     recipient: &str,
-    not_on_or_after: DateTime<Utc>,
+    not_on_or_after: Timestamp,
     in_response_to: Option<&str>,
     address: Option<&str>,
 ) -> SubjectConfirmation {
@@ -286,7 +289,7 @@ pub fn validate_holder_of_key(
 /// certificate (used by the IdP when issuing HoK assertions).
 pub fn build_holder_of_key_confirmation(
     subject_cert_der: &[u8],
-    not_on_or_after: Option<DateTime<Utc>>,
+    not_on_or_after: Option<Timestamp>,
     recipient: Option<&str>,
     in_response_to: Option<&str>,
 ) -> SubjectConfirmation {
@@ -359,11 +362,10 @@ pub fn validate_confirmation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
 
     fn make_bearer_data(
         recipient: &str,
-        not_on_or_after: DateTime<Utc>,
+        not_on_or_after: Timestamp,
         in_response_to: Option<&str>,
     ) -> SubjectConfirmation {
         SubjectConfirmation {
@@ -384,7 +386,7 @@ mod tests {
         BearerValidationParams {
             recipient: "https://sp.example.com/acs",
             in_response_to: Some("_req123"),
-            now: Utc::now(),
+            now: Timestamp::now(),
             clock_skew_seconds: 180,
             check_address: false,
             client_address: None,
@@ -393,7 +395,7 @@ mod tests {
 
     #[test]
     fn test_valid_bearer() {
-        let future = Utc::now() + TimeDelta::minutes(5);
+        let future = Timestamp::now() + SignedDuration::from_mins(5);
         let conf = make_bearer_data("https://sp.example.com/acs", future, Some("_req123"));
         let params = default_bearer_params();
         let result = validate_bearer(&conf, &params);
@@ -418,7 +420,7 @@ mod tests {
 
     #[test]
     fn test_bearer_recipient_mismatch() {
-        let future = Utc::now() + TimeDelta::minutes(5);
+        let future = Timestamp::now() + SignedDuration::from_mins(5);
         let conf = make_bearer_data("https://evil.example.com/acs", future, Some("_req123"));
         let params = default_bearer_params();
         let result = validate_bearer(&conf, &params);
@@ -428,7 +430,7 @@ mod tests {
 
     #[test]
     fn test_bearer_expired() {
-        let past = Utc::now() - TimeDelta::minutes(10);
+        let past = Timestamp::now() - SignedDuration::from_mins(10);
         let conf = make_bearer_data("https://sp.example.com/acs", past, Some("_req123"));
         let params = default_bearer_params();
         let result = validate_bearer(&conf, &params);
@@ -438,7 +440,7 @@ mod tests {
 
     #[test]
     fn test_bearer_in_response_to_mismatch() {
-        let future = Utc::now() + TimeDelta::minutes(5);
+        let future = Timestamp::now() + SignedDuration::from_mins(5);
         let conf = make_bearer_data("https://sp.example.com/acs", future, Some("_wrong"));
         let params = default_bearer_params();
         let result = validate_bearer(&conf, &params);
@@ -448,7 +450,7 @@ mod tests {
 
     #[test]
     fn test_bearer_unsolicited_no_in_response_to() {
-        let future = Utc::now() + TimeDelta::minutes(5);
+        let future = Timestamp::now() + SignedDuration::from_mins(5);
         let conf = make_bearer_data(
             "https://sp.example.com/acs",
             future,
@@ -464,7 +466,7 @@ mod tests {
 
     #[test]
     fn test_bearer_address_check() {
-        let future = Utc::now() + TimeDelta::minutes(5);
+        let future = Timestamp::now() + SignedDuration::from_mins(5);
         let mut conf = make_bearer_data("https://sp.example.com/acs", future, Some("_req123"));
         conf.subject_confirmation_data.as_mut().unwrap().address =
             Some("192.168.1.100".to_string());
@@ -481,7 +483,7 @@ mod tests {
 
     #[test]
     fn test_build_bearer_confirmation() {
-        let not_on_or_after = Utc::now() + TimeDelta::minutes(5);
+        let not_on_or_after = Timestamp::now() + SignedDuration::from_mins(5);
         let conf = build_bearer_confirmation(
             "https://sp.example.com/acs",
             not_on_or_after,
@@ -559,7 +561,7 @@ mod tests {
         let cert_der: &[u8] = b"roundtrip-cert";
         let conf = build_holder_of_key_confirmation(
             cert_der,
-            Some(Utc::now() + TimeDelta::minutes(5)),
+            Some(Timestamp::now() + SignedDuration::from_mins(5)),
             Some("https://sp.example.com/acs"),
             None,
         );

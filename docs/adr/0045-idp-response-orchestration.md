@@ -180,7 +180,8 @@ existing primitives into the profile flow, and move the semantics proven in
    Signature and digest algorithms follow the per-SP `SigningPreference`,
    resolved against the SP's metadata advertisement but only ever among the
    IdP's own entries (the advertisement is untrusted); with none configured
-   the signer's defaults (RSA-SHA256, SHA-256) apply. The advertisement is
+   the signer's defaults (key-aware signature method, SHA-256 reference digest
+   since 0.12) apply. The advertisement is
    read from the entity-level extensions and the SAML 2.0 SP role the request
    was bound to, not from every role of the entity; signatures are matched
    against `alg:SigningMethod` entries and digests against `alg:DigestMethod`

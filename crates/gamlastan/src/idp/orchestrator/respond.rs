@@ -6,7 +6,7 @@
 //! test exhaustively. [`create_authn_response`] and
 //! [`create_denial_response`] perform the actual assembly in a fixed order.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::core::assertion::name_id::NameId;
 use crate::core::protocol::response::Response;
@@ -97,7 +97,7 @@ pub fn check_request(
     let requested = params.requested_authn_context();
     let picked = engine.broker.pick(requested.as_ref());
     let session_lifetime = engine.decisions.session_lifetime(&processed.sp_entity_id);
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // A reusable session is one that exists, has not passed its own absolute
     // expiry (authn_instant + session_lifetime - independent of whatever
@@ -171,32 +171,28 @@ const MAX_AUTHORITY_LEN: usize = 1024;
 /// crate can represent.
 ///
 /// A lifetime comes from the policy and a start time from the application, so a
-/// large enough pair cannot be added: `chrono`'s `+` panics on overflow, which
+/// large enough pair cannot be added: `jiff`'s `+` panics on overflow, which
 /// would take down the request thread. This is caught before anything is stored.
-fn expiry(
-    what: &str,
-    start: DateTime<Utc>,
-    length: TimeDelta,
-) -> Result<DateTime<Utc>, ProfileError> {
+fn expiry(what: &str, start: Timestamp, length: SignedDuration) -> Result<Timestamp, ProfileError> {
     checked_wire_add(start, length).ok_or_else(|| {
         ProfileError::Other(format!(
             "the {what} of {} seconds cannot be added to {start}: the result is not a date \
              a response can carry (years 0001-9999), so no response is issued",
-            length.num_seconds()
+            length.as_secs()
         ))
     })
 }
 
 /// Whether `start + length` is at or before `now`.
 ///
-/// For a sum `chrono` cannot hold, the direction decides: past the last date with a
+/// For a sum `jiff` cannot hold, the direction decides: past the last date with a
 /// positive `length` is an expiry that has not been reached; before the first date
 /// with a negative `length` is one long gone. Treating both alike would make a
 /// session with a hugely negative lifetime look unexpired.
-fn has_expired(start: DateTime<Utc>, length: TimeDelta, now: DateTime<Utc>) -> bool {
-    match start.checked_add_signed(length) {
-        Some(expiry) => expiry <= now,
-        None => length < TimeDelta::zero(),
+fn has_expired(start: Timestamp, length: SignedDuration, now: Timestamp) -> bool {
+    match start.checked_add(length) {
+        Ok(expiry) => expiry <= now,
+        Err(_) => length < SignedDuration::ZERO,
     }
 }
 
@@ -443,7 +439,7 @@ pub fn create_authn_response(
     // by every SP validator, so refuse it here, before anything is stored.
     if let Some(authn_instant) = subject.authn_instant {
         let session_lifetime = engine.decisions.session_lifetime(&processed.sp_entity_id);
-        if has_expired(authn_instant, session_lifetime, Utc::now()) {
+        if has_expired(authn_instant, session_lifetime, Timestamp::now()) {
             return denied(engine, params, &Denial::AuthnFailed);
         }
     }
@@ -453,14 +449,14 @@ pub fn create_authn_response(
     // usually meant to outlive any one assertion (E79). Both expiry dates are
     // worked out here, before the NameID is stored, so a lifetime that cannot be
     // added to its start time is refused without leaving a record behind.
-    let now = Utc::now();
+    let now = Timestamp::now();
     let lifetime = engine.decisions.lifetime(&processed.sp_entity_id);
-    let assertion_lifetime_seconds = lifetime.num_seconds().max(0) as u64;
+    let assertion_lifetime_seconds = lifetime.as_secs().max(0) as u64;
     let session_lifetime = engine.decisions.session_lifetime(&processed.sp_entity_id);
     let not_on_or_after = expiry(
         "assertion lifetime",
         now,
-        TimeDelta::seconds(assertion_lifetime_seconds as i64),
+        SignedDuration::from_secs(assertion_lifetime_seconds as i64),
     )?;
     // Derived from the subject's actual authn_instant (the original
     // authentication time for a reused session; "now" for a fresh one), not
@@ -565,7 +561,7 @@ pub fn create_denial_response(
 ) -> Result<DeniedResponse, ProfileError> {
     params.check_bound()?;
     let processed = &params.processed;
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     let response: Response = create_error_response(
         engine.idp_entity_id,
@@ -750,25 +746,23 @@ fn construct_name_id(
 #[cfg(test)]
 mod expiry_tests {
     use super::*;
-    use chrono::TimeZone;
 
-    /// `checked_add_signed` is `None` for an underflow as well as an overflow, and
+    /// `checked_add` fails for an underflow as well as an overflow, and
     /// the two mean opposite things for an expiry: one past the last date has not
     /// been reached, one before the first date is long gone. (The policy never
     /// yields a negative lifetime, but a start time is the application's.)
     #[test]
     fn has_expired_judges_an_unrepresentable_sum_by_its_direction() {
-        let now = Utc
-            .with_ymd_and_hms(2026, 11, 2, 12, 0, 0)
-            .single()
+        let now = jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::date(2026, 11, 2).at(12, 0, 0, 0))
             .unwrap();
-        let huge = TimeDelta::seconds(9_000_000_000_000);
+        let huge = SignedDuration::from_secs(9_000_000_000_000);
 
         // Ordinary sums compare normally, and the boundary counts as expired.
-        let start = now - TimeDelta::hours(1);
-        assert!(!has_expired(start, TimeDelta::hours(2), now));
-        assert!(has_expired(start, TimeDelta::hours(1), now));
-        assert!(has_expired(start, TimeDelta::minutes(30), now));
+        let start = now - SignedDuration::from_hours(1);
+        assert!(!has_expired(start, SignedDuration::from_hours(2), now));
+        assert!(has_expired(start, SignedDuration::from_hours(1), now));
+        assert!(has_expired(start, SignedDuration::from_mins(30), now));
 
         // Past the last date: not reached.
         assert!(!has_expired(now, huge, now));

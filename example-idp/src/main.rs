@@ -53,7 +53,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use actix_web::{web, App, HttpRequest, HttpResponse, HttpServer};
-use chrono::{TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use log::info;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -178,7 +178,7 @@ struct PendingAuthnRequest {
 struct Session {
     username: String,
     session_index: String,
-    authn_instant: chrono::DateTime<Utc>,
+    authn_instant: Timestamp,
     /// AuthnContextClassRef established by the original login.
     authn_context_class_ref: String,
 }
@@ -260,12 +260,14 @@ fn response_decisions(config: &IdpConfig) -> ReleasePolicy {
                 on_demand: true,
             })
             .with_lifetime(
-                TimeDelta::try_seconds(config.assertion_lifetime_seconds as i64)
-                    .unwrap_or(TimeDelta::try_minutes(5).unwrap()),
+                i64::try_from(config.assertion_lifetime_seconds)
+                    .map(SignedDuration::from_secs)
+                    .unwrap_or_else(|_| SignedDuration::from_mins(5)),
             )
             .with_session_lifetime(
-                TimeDelta::try_seconds(config.session_lifetime_seconds as i64)
-                    .unwrap_or(TimeDelta::try_hours(8).unwrap()),
+                i64::try_from(config.session_lifetime_seconds)
+                    .map(SignedDuration::from_secs)
+                    .unwrap_or_else(|_| SignedDuration::from_hours(8)),
             )
             .with_fail_on_missing_requested(false),
     )
@@ -766,7 +768,7 @@ async fn handle_login(
     // Create session
     let session_id = SamlId::generate().to_string();
     let session_index = SamlId::generate().to_string();
-    let authn_instant = Utc::now();
+    let authn_instant = Timestamp::now();
     {
         let mut sessions = state.sessions.lock().unwrap();
         sessions.insert(
@@ -1317,10 +1319,10 @@ fn load_signing_context(cert_dir: &str) -> io::Result<Arc<IdpSigningContext>> {
     let mut keys_manager = gamlastan::crypto::KeysManager::new();
     keys_manager.add_key(signing_key);
 
-    Ok(Arc::new(IdpSigningContext::new(
-        SamlSigner::new(keys_manager),
-        cert_b64,
-    )))
+    Ok(Arc::new(
+        IdpSigningContext::try_new(SamlSigner::new(keys_manager), cert_b64)
+            .map_err(io::Error::other)?,
+    ))
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────
@@ -1408,13 +1410,16 @@ async fn main() -> io::Result<()> {
         ));
     }
 
-    let tls_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            cert_chain,
-            rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0)),
-        )
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS error: {e}")))?;
+    let tls_config =
+        ServerConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS error: {e}")))?
+            .with_no_client_auth()
+            .with_single_cert(
+                cert_chain,
+                rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0)),
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS error: {e}")))?;
 
     info!("Starting Example IdP at {base_url}");
     info!("  Entity ID: {base_url}/metadata");
@@ -1450,13 +1455,13 @@ async fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use gamlastan::core::assertion::issuer::Issuer;
     use gamlastan::core::identifiers::SamlVersion;
     use gamlastan::core::protocol::request::{AuthnContextComparison, AuthnRequest, RequestBase};
     use gamlastan::metadata::types::endpoint::{Endpoint, IndexedEndpoint};
     use gamlastan::metadata::types::role_descriptor::{RoleDescriptorBase, SsoDescriptorBase};
     use gamlastan::metadata::types::sp::SpSsoDescriptor;
+    use jiff::Timestamp;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1582,7 +1587,7 @@ mod tests {
             base: RequestBase {
                 id: "_req1".to_string(),
                 version: SamlVersion::V2_0,
-                issue_instant: Utc::now(),
+                issue_instant: Timestamp::now(),
                 destination: Some("https://idp.example.se/sso".to_string()),
                 consent: None,
                 issuer: Some(Issuer::entity(issuer)),

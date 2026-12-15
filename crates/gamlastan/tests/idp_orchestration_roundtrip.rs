@@ -7,7 +7,7 @@
 //! issued a response" and "an SP would actually accept it" that the
 //! orchestrator's own unit tests (which stop at `IssuedResponse`) cannot see.
 
-use chrono::Utc;
+use jiff::{SignedDuration, Timestamp};
 
 use gamlastan::core::protocol::response::ResponseRef;
 use gamlastan::crypto::keys::loader;
@@ -203,7 +203,7 @@ fn orchestrated_response_is_accepted_by_the_sp_side() {
         Some(REQUEST_ID),
         IDP,
         &verified_signed_ids,
-        Utc::now(),
+        Timestamp::now(),
     )
     .expect("the SP-side path must accept a response the engine itself issued");
 
@@ -219,8 +219,8 @@ fn orchestrated_response_is_accepted_by_the_sp_side() {
     );
     // XML serialization truncates to whole seconds; compare at that precision.
     assert_eq!(
-        result.session_not_on_or_after.map(|t| t.timestamp()),
-        Some(issued.not_on_or_after.timestamp())
+        result.session_not_on_or_after.map(|t| t.as_second()),
+        Some(issued.not_on_or_after.as_second())
     );
 }
 
@@ -239,8 +239,8 @@ fn session_lifetime_is_independent_of_assertion_lifetime() {
                 assertion: true,
                 on_demand: false,
             })
-            .with_lifetime(chrono::TimeDelta::minutes(5))
-            .with_session_lifetime(chrono::TimeDelta::hours(8)),
+            .with_lifetime(SignedDuration::from_mins(5))
+            .with_session_lifetime(SignedDuration::from_hours(8)),
     );
 
     let engine = ResponseEngine {
@@ -290,7 +290,7 @@ fn session_lifetime_is_independent_of_assertion_lifetime() {
         Some(REQUEST_ID),
         IDP,
         &verified_signed_ids,
-        Utc::now(),
+        Timestamp::now(),
     )
     .expect("the SP-side path must accept a response the engine itself issued");
 
@@ -301,9 +301,9 @@ fn session_lifetime_is_independent_of_assertion_lifetime() {
     // session's (8h) - specifically, the session must outlive the assertion
     // by roughly the 8h - 5min difference between the two configured
     // lifetimes, not be equal to it.
-    let delta = session_not_on_or_after - issued.not_on_or_after;
+    let delta = session_not_on_or_after.duration_since(issued.not_on_or_after);
     assert!(
-        delta > chrono::TimeDelta::hours(7),
+        delta > SignedDuration::from_hours(7),
         "session lifetime did not outlive the assertion lifetime as configured: delta={delta:?}"
     );
 }

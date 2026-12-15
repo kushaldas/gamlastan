@@ -151,3 +151,14 @@ async fn main() -> std::io::Result<()> {
 ## License
 
 BSD-2-Clause
+
+## Checked signing contexts and PQ signatures
+
+Prefer `IdpSigningContext::try_new(signer, cert_b64)` to validate that the
+advertised certificate belongs to the active software or injected signer.
+For SP Redirect signing, `SpSigningContext::try_new(signer, method)` derives
+or validates the method. Software defaults follow the active key, including
+the exact ML-DSA or SLH-DSA parameter set; RSA defaults remain RSA-SHA256.
+Use an explicit PQ or combined `AlgorithmPolicy` on verification paths.
+See [the PQ migration guide](../../docs/post-quantum.md) for aliases,
+certificate trust, metadata negotiation, and Redirect size limitations.

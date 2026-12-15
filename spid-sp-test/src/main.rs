@@ -50,7 +50,7 @@ use gamlastan::metadata::types::spid::{SpidContactExtensions, SpidSpType};
 use gamlastan::security::{InMemoryReplayCache, ReplayCache, SecurityConfig};
 use gamlastan::xml::serialize::SamlSerialize;
 
-use chrono::Utc;
+use jiff::{SignedDuration, Timestamp};
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
@@ -122,10 +122,16 @@ fn register_replay_ids(
     security_config: &SecurityConfig,
     response: &Response,
 ) -> bool {
-    let fallback_expiry = Utc::now()
-        + chrono::TimeDelta::seconds(
-            (security_config.max_assertion_age_seconds + security_config.clock_skew_seconds) as i64,
-        );
+    let fallback_expiry = Timestamp::now()
+        .checked_add(SignedDuration::from_secs(
+            i64::try_from(
+                security_config
+                    .max_assertion_age_seconds
+                    .saturating_add(security_config.clock_skew_seconds),
+            )
+            .unwrap_or(i64::MAX),
+        ))
+        .unwrap_or(Timestamp::MAX);
 
     if !replay_cache.check_and_insert(&response.base.id, fallback_expiry) {
         return false;
@@ -361,7 +367,7 @@ async fn sp_login(state: web::Data<AppState>, query: web::Query<LoginParams>) ->
         base: RequestBase {
             id: request_id.clone(),
             version: SamlVersion::V2_0,
-            issue_instant: Utc::now(),
+            issue_instant: Timestamp::now(),
             destination: Some(state.idp_sso_url.clone()),
             consent: None,
             issuer: Some(Issuer {
@@ -660,9 +666,10 @@ async fn sp_acs(state: web::Data<AppState>, form: web::Form<AcsForm>) -> HttpRes
 
     // 6c. Response MUST have IssueInstant (already required by parser, but check age)
     {
-        let now = Utc::now();
-        let diff = (now - response.base.issue_instant)
-            .num_seconds()
+        let now = Timestamp::now();
+        let diff = now
+            .duration_since(response.base.issue_instant)
+            .as_secs()
             .unsigned_abs();
         // Response IssueInstant must be recent (within 5 minutes + skew)
         let max_age = state.security_config.max_assertion_age_seconds
@@ -809,8 +816,11 @@ async fn sp_acs(state: web::Data<AppState>, form: web::Form<AcsForm>) -> HttpRes
 
         // 8c. Assertion IssueInstant age check
         {
-            let now = Utc::now();
-            let diff = (now - assertion.issue_instant).num_seconds().unsigned_abs();
+            let now = Timestamp::now();
+            let diff = now
+                .duration_since(assertion.issue_instant)
+                .as_secs()
+                .unsigned_abs();
             let max_age = state.security_config.max_assertion_age_seconds
                 + state.security_config.clock_skew_seconds;
             if diff > max_age {
@@ -949,11 +959,12 @@ async fn sp_acs(state: web::Data<AppState>, form: web::Form<AcsForm>) -> HttpRes
                             // NotOnOrAfter must be present and not expired
                             match scd.not_on_or_after {
                                 Some(nooa) => {
-                                    let now = Utc::now();
-                                    let skew = chrono::TimeDelta::seconds(
-                                        state.security_config.clock_skew_seconds as i64,
+                                    let now = Timestamp::now();
+                                    let skew = SignedDuration::from_secs(
+                                        i64::try_from(state.security_config.clock_skew_seconds)
+                                            .unwrap_or(i64::MAX),
                                     );
-                                    if now > nooa + skew {
+                                    if now > nooa.checked_add(skew).unwrap_or(Timestamp::MAX) {
                                         log::warn!("ACS: SubjectConfirmationData NotOnOrAfter expired: {nooa}");
                                         return HttpResponse::BadRequest()
                                             .body("SubjectConfirmation expired");
@@ -1002,14 +1013,15 @@ async fn sp_acs(state: web::Data<AppState>, form: web::Form<AcsForm>) -> HttpRes
                 return HttpResponse::BadRequest().body("Conditions missing");
             }
             Some(conditions) => {
-                let now = Utc::now();
-                let skew =
-                    chrono::TimeDelta::seconds(state.security_config.clock_skew_seconds as i64);
+                let now = Timestamp::now();
+                let skew = SignedDuration::from_secs(
+                    i64::try_from(state.security_config.clock_skew_seconds).unwrap_or(i64::MAX),
+                );
 
                 // NotBefore must be present
                 match conditions.not_before {
                     Some(nb) => {
-                        if now + skew < nb {
+                        if now.checked_add(skew).unwrap_or(Timestamp::MAX) < nb {
                             log::warn!("ACS: Conditions NotBefore not yet valid: {nb}");
                             return HttpResponse::BadRequest()
                                 .body("Conditions NotBefore not yet valid");
@@ -1024,7 +1036,7 @@ async fn sp_acs(state: web::Data<AppState>, form: web::Form<AcsForm>) -> HttpRes
                 // NotOnOrAfter must be present
                 match conditions.not_on_or_after {
                     Some(nooa) => {
-                        if now > nooa + skew {
+                        if now > nooa.checked_add(skew).unwrap_or(Timestamp::MAX) {
                             log::warn!("ACS: Conditions NotOnOrAfter expired: {nooa}");
                             return HttpResponse::BadRequest()
                                 .body("Conditions NotOnOrAfter expired");
@@ -1590,13 +1602,16 @@ async fn main() -> io::Result<()> {
         ));
     }
 
-    let tls_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            cert_chain,
-            rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0)),
-        )
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS error: {e}")))?;
+    let tls_config =
+        ServerConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS error: {e}")))?
+            .with_no_client_auth()
+            .with_single_cert(
+                cert_chain,
+                rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0)),
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS error: {e}")))?;
 
     info!("Starting SPID SP Test on https://{sp_host}:{sp_port}");
 
@@ -1648,13 +1663,13 @@ fn pem_to_der(pem_data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
     use gamlastan::core::assertion::conditions::{AudienceRestriction, Conditions};
     use gamlastan::core::assertion::issuer::Issuer;
     use gamlastan::core::assertion::types::Assertion;
     use gamlastan::core::protocol::response::ResponseBase;
     use gamlastan::core::protocol::status::Status;
     use gamlastan::crypto::KeysManager;
+    use jiff::SignedDuration;
 
     fn test_app_state() -> AppState {
         AppState {
@@ -1709,7 +1724,7 @@ mod tests {
     }
 
     fn replay_test_response() -> Response {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Response {
             base: ResponseBase {
                 id: "_resp1".to_string(),
@@ -1730,8 +1745,8 @@ mod tests {
                 has_signature: true,
                 subject: None,
                 conditions: Some(Conditions {
-                    not_before: Some(now - TimeDelta::seconds(5)),
-                    not_on_or_after: Some(now + TimeDelta::minutes(5)),
+                    not_before: Some(now - SignedDuration::from_secs(5)),
+                    not_on_or_after: Some(now + SignedDuration::from_mins(5)),
                     audience_restrictions: vec![AudienceRestriction {
                         audiences: vec!["https://sp.example.com/metadata".to_string()],
                     }],

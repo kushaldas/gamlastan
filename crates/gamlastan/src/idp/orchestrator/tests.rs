@@ -7,7 +7,7 @@
 //! `fail_on_missing_requested` on/off behaviour through
 //! [`create_authn_response`].
 
-use chrono::{TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::core::assertion::attribute::{Attribute, AttributeValue};
 use crate::core::assertion::name_id::NameId;
@@ -152,7 +152,7 @@ fn session(method: AuthnMethodRef) -> EstablishedSession {
     EstablishedSession {
         subject_id: "alice".to_string(),
         authn_method: method,
-        authn_instant: Utc::now(),
+        authn_instant: Timestamp::now(),
         session_index: "_sess_1".to_string(),
     }
 }
@@ -286,7 +286,7 @@ fn expired_session_is_not_reused() {
     // could be reused indefinitely regardless of how long ago it was
     // actually established.
     let decisions = ReleasePolicy::with_default(
-        crate::idp::policy::PolicyEntry::new().with_session_lifetime(TimeDelta::minutes(30)),
+        crate::idp::policy::PolicyEntry::new().with_session_lifetime(SignedDuration::from_mins(30)),
     );
     let engine = engine_with_decisions(&decisions);
     let p = params(processed(
@@ -299,7 +299,7 @@ fn expired_session_is_not_reused() {
         class_ref: PASSWORD.to_string(),
         authn_authority: None,
     });
-    s.authn_instant = Utc::now() - TimeDelta::hours(1);
+    s.authn_instant = Timestamp::now() - SignedDuration::from_hours(1);
     let d = check_request(&engine, &p, Some(&s));
     assert!(
         matches!(d, Disposition::Authenticate { .. }),
@@ -310,7 +310,7 @@ fn expired_session_is_not_reused() {
 #[test]
 fn expired_session_plus_passive_denies_no_passive() {
     let decisions = ReleasePolicy::with_default(
-        crate::idp::policy::PolicyEntry::new().with_session_lifetime(TimeDelta::minutes(30)),
+        crate::idp::policy::PolicyEntry::new().with_session_lifetime(SignedDuration::from_mins(30)),
     );
     let engine = engine_with_decisions(&decisions);
     let p = params(processed(
@@ -323,7 +323,7 @@ fn expired_session_plus_passive_denies_no_passive() {
         class_ref: PASSWORD.to_string(),
         authn_authority: None,
     });
-    s.authn_instant = Utc::now() - TimeDelta::hours(1);
+    s.authn_instant = Timestamp::now() - SignedDuration::from_hours(1);
     let d = check_request(&engine, &p, Some(&s));
     assert!(matches!(
         d,
@@ -930,7 +930,7 @@ fn a_bad_authn_method_is_refused_before_a_durable_nameid_is_stored() {
 fn a_session_that_expired_before_issuance_is_refused_and_nothing_is_stored() {
     use crate::idp::orchestrator::{AuthenticatedSubject, Denial};
     let decisions = ReleasePolicy::with_default(
-        crate::idp::policy::PolicyEntry::new().with_session_lifetime(TimeDelta::hours(8)),
+        crate::idp::policy::PolicyEntry::new().with_session_lifetime(SignedDuration::from_hours(8)),
     );
     with_engine(&decisions, |engine, idents| {
         // Approved by `check_request` earlier, but past its absolute expiry now.
@@ -940,7 +940,7 @@ fn a_session_that_expired_before_issuance_is_refused_and_nothing_is_stored() {
             true,
         ));
         let subject = AuthenticatedSubject {
-            authn_instant: Some(Utc::now() - TimeDelta::hours(9)),
+            authn_instant: Some(Timestamp::now() - SignedDuration::from_hours(9)),
             ..subject_without_mail()
         };
         match create_authn_response(engine, &p, &subject).unwrap() {
@@ -962,12 +962,12 @@ fn reused_session_asserts_its_original_absolute_expiry_not_a_sliding_one() {
     use crate::xml::{parse_saml, parse_secure};
 
     let decisions = ReleasePolicy::with_default(
-        crate::idp::policy::PolicyEntry::new().with_session_lifetime(TimeDelta::hours(8)),
+        crate::idp::policy::PolicyEntry::new().with_session_lifetime(SignedDuration::from_hours(8)),
     );
     let engine = engine_with_decisions(&decisions);
     let p = params(processed(false, false, vec![], None));
 
-    let original_authn_instant = Utc::now() - TimeDelta::hours(7);
+    let original_authn_instant = Timestamp::now() - SignedDuration::from_hours(7);
     let subject = crate::idp::orchestrator::AuthenticatedSubject {
         subject_id: "alice".to_string(),
         attributes: vec![mail_attribute()],
@@ -993,9 +993,10 @@ fn reused_session_asserts_its_original_absolute_expiry_not_a_sliding_one() {
     let session_not_on_or_after = statement.session_not_on_or_after.expect("set");
 
     // Expected: original_authn_instant + 8h, NOT now + 8h.
-    let expected = original_authn_instant + TimeDelta::hours(8);
-    let delta = (session_not_on_or_after - expected)
-        .num_milliseconds()
+    let expected = original_authn_instant + SignedDuration::from_hours(8);
+    let delta = session_not_on_or_after
+        .duration_since(expected)
+        .as_millis()
         .abs();
     assert!(
         delta < 1000,
@@ -1008,23 +1009,27 @@ fn reused_session_asserts_its_original_absolute_expiry_not_a_sliding_one() {
 fn issued_not_on_or_after_matches_the_wire_assertion_lifetime() {
     // Regression: the assertion's wire NotOnOrAfter is built from a
     // normalized (whole-second, non-negative) lifetime
-    // (`lifetime.num_seconds().max(0)`), but IssuedResponse.not_on_or_after
+    // (`lifetime.as_secs().max(0)`), but IssuedResponse.not_on_or_after
     // must be derived from that same normalized value, not the raw
-    // sub-second TimeDelta, or the two can disagree.
+    // sub-second SignedDuration, or the two can disagree.
     let decisions = ReleasePolicy::with_default(
-        crate::idp::policy::PolicyEntry::new().with_lifetime(TimeDelta::milliseconds(2_500)),
+        crate::idp::policy::PolicyEntry::new().with_lifetime(SignedDuration::from_millis(2_500)),
     );
     let engine = engine_with_decisions(&decisions);
     let p = params(processed(false, false, vec![], None));
     let subject = subject_with_mail();
 
-    let before = chrono::Utc::now();
+    let before = Timestamp::now();
     let outcome = create_authn_response(&engine, &p, &subject).unwrap();
     match outcome {
         ResponseOutcome::Issued(issued) => {
             // The normalized lifetime is 2 whole seconds, not 2.5.
-            let expected = before + TimeDelta::seconds(2);
-            let delta = (issued.not_on_or_after - expected).num_milliseconds().abs();
+            let expected = before + SignedDuration::from_secs(2);
+            let delta = issued
+                .not_on_or_after
+                .duration_since(expected)
+                .as_millis()
+                .abs();
             assert!(
                 delta < 500,
                 "not_on_or_after {} should be ~2s (normalized) after issuance, not 2.5s",
@@ -2322,13 +2327,13 @@ fn authn_failed_denial_response_differs_from_cancelled_only_in_message() {
 // ── lifetimes that cannot be added to a date ───────────────────────────────
 
 /// A lifetime comes from the policy and a start time from the application. When the
-/// two cannot be added, `chrono`'s `+` panics; the engine must refuse with an error
+/// two cannot be added, `jiff`'s `+` panics; the engine must refuse with an error
 /// instead, and before a durable NameID is stored.
 #[test]
 fn a_lifetime_too_long_to_add_is_refused_before_a_durable_nameid_is_stored() {
     use crate::idp::policy::PolicyEntry;
-    // About 285 000 years: a valid `TimeDelta`, past the last date `chrono` has.
-    let too_long = TimeDelta::seconds(9_000_000_000_000);
+    // About 285 000 years: a valid `SignedDuration`, past the last date `jiff` has.
+    let too_long = SignedDuration::from_secs(9_000_000_000_000);
     for (what, entry) in [
         ("assertion", PolicyEntry::new().with_lifetime(too_long)),
         (
@@ -2364,10 +2369,10 @@ fn an_authn_instant_at_the_end_of_time_is_refused_not_a_panic() {
             true,
         ));
         // The default session lifetime is an hour, so this is half an hour short of
-        // being able to add it: the sum is past the last date `chrono` has. (Exactly
+        // being able to add it: the sum is past the last date `jiff` has. (Exactly
         // an hour short lands on that date and is issued.)
         let subject = AuthenticatedSubject {
-            authn_instant: Some(chrono::DateTime::<Utc>::MAX_UTC - TimeDelta::minutes(30)),
+            authn_instant: Some(Timestamp::MAX - SignedDuration::from_mins(30)),
             ..subject_without_mail()
         };
         let err = create_authn_response(engine, &p, &subject).unwrap_err();
@@ -2383,7 +2388,7 @@ fn an_authn_instant_at_the_end_of_time_is_refused_not_a_panic() {
 fn a_session_lifetime_too_long_to_add_does_not_panic_check_request() {
     use crate::idp::policy::PolicyEntry;
     let decisions = ReleasePolicy::with_default(
-        PolicyEntry::new().with_session_lifetime(TimeDelta::seconds(9_000_000_000_000)),
+        PolicyEntry::new().with_session_lifetime(SignedDuration::from_secs(9_000_000_000_000)),
     );
     with_engine(&decisions, |engine, _| {
         let p = params(processed(
@@ -2401,15 +2406,14 @@ fn a_session_lifetime_too_long_to_add_does_not_panic_check_request() {
     });
 }
 
-/// `chrono` holds dates far past year 9999 but writes them as `+11526-...`, which is
-/// not an `xs:dateTime`, so a response carrying one could not be read back. The
-/// limit is what a document can hold, not what `chrono` can add.
+/// An expiry past year 9999 cannot be written as an `xs:dateTime`, so a response
+/// carrying one could not be read back. The limit is what a document can hold.
 #[test]
-fn an_expiry_past_year_9999_is_refused_though_chrono_can_hold_it() {
+fn an_expiry_past_year_9999_is_refused() {
     use crate::idp::policy::PolicyEntry;
-    // About 9 500 years: fine for `chrono`, not for the wire.
+    // About 9 500 years: past year 9999, not representable on the wire.
     let decisions = ReleasePolicy::with_default(
-        PolicyEntry::new().with_session_lifetime(TimeDelta::seconds(300_000_000_000)),
+        PolicyEntry::new().with_session_lifetime(SignedDuration::from_secs(300_000_000_000)),
     );
     with_engine(&decisions, |engine, idents| {
         let p = params(processed_with_name_id_policy(
@@ -2423,7 +2427,7 @@ fn an_expiry_past_year_9999_is_refused_though_chrono_can_hold_it() {
     });
     // A long but writable lifetime is issued.
     let decisions = ReleasePolicy::with_default(
-        PolicyEntry::new().with_session_lifetime(TimeDelta::days(365 * 100)),
+        PolicyEntry::new().with_session_lifetime(SignedDuration::from_hours(24 * 365 * 100)),
     );
     with_engine(&decisions, |engine, _| {
         let p = params(processed(false, false, vec![], None));
@@ -2438,7 +2442,7 @@ fn an_expiry_past_year_9999_is_refused_though_chrono_can_hold_it() {
 fn a_negative_session_lifetime_is_read_as_zero_so_a_session_is_not_reusable() {
     use crate::idp::policy::PolicyEntry;
     let decisions = ReleasePolicy::with_default(
-        PolicyEntry::new().with_session_lifetime(TimeDelta::seconds(-9_000_000_000_000)),
+        PolicyEntry::new().with_session_lifetime(SignedDuration::from_secs(-9_000_000_000_000)),
     );
     with_engine(&decisions, |engine, _| {
         let s = session(AuthnMethodRef::Inline {
@@ -2470,7 +2474,7 @@ fn a_reused_session_under_a_negative_lifetime_is_refused_as_expired() {
     use crate::idp::orchestrator::AuthenticatedSubject;
     use crate::idp::policy::PolicyEntry;
     let decisions = ReleasePolicy::with_default(
-        PolicyEntry::new().with_session_lifetime(TimeDelta::seconds(-9_000_000_000_000)),
+        PolicyEntry::new().with_session_lifetime(SignedDuration::from_secs(-9_000_000_000_000)),
     );
     with_engine(&decisions, |engine, idents| {
         let p = params(processed_with_name_id_policy(
@@ -2479,7 +2483,7 @@ fn a_reused_session_under_a_negative_lifetime_is_refused_as_expired() {
             true,
         ));
         let subject = AuthenticatedSubject {
-            authn_instant: Some(Utc::now()),
+            authn_instant: Some(Timestamp::now()),
             ..subject_without_mail()
         };
         let outcome = create_authn_response(engine, &p, &subject).unwrap();

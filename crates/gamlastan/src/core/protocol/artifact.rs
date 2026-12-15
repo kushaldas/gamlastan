@@ -3,7 +3,7 @@
 // ArtifactResolve: request to resolve an artifact to the original SAML message.
 // ArtifactResponse: response containing the resolved SAML message.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::issuer::{Issuer, IssuerRef};
 use crate::core::identifiers::SamlVersion;
@@ -18,7 +18,7 @@ pub struct ArtifactResolveRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -55,7 +55,7 @@ pub struct ArtifactResolve {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<String>,
     /// Consent URI.
@@ -76,7 +76,7 @@ pub struct ArtifactResponseRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the response was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -120,7 +120,7 @@ pub struct ArtifactResponse {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the response was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<String>,
     /// Consent URI.
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn test_artifact_resolve_ref_to_owned() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let resolve = ArtifactResolveRef {
             id: "_artifact_req_1",
             version: SamlVersion::V2_0,
@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn test_artifact_response_ref_to_owned() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let message_bytes = b"<samlp:Response>...</samlp:Response>";
         let resp = ArtifactResponseRef {
             id: "_artifact_resp_1",
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn test_artifact_response_no_message() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let resp = ArtifactResponseRef {
             id: "_resp_no_msg",
             version: SamlVersion::V2_0,

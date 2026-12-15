@@ -1,7 +1,7 @@
 // SAML 2.0 Subject types
 
 use super::name_id::{NameIdOrEncryptedId, NameIdOrEncryptedIdRef};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// Borrowed Subject.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,9 +75,9 @@ pub struct SubjectConfirmation {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubjectConfirmationDataRef<'a> {
     /// The earliest time instant at which the subject can be confirmed (SHOULD NOT be present for bearer per profiles).
-    pub not_before: Option<DateTime<Utc>>,
+    pub not_before: Option<Timestamp>,
     /// The time instant at which the subject can no longer be confirmed.
-    pub not_on_or_after: Option<DateTime<Utc>>,
+    pub not_on_or_after: Option<Timestamp>,
     /// The URI to which the assertion must be delivered (ACS URL for bearer).
     pub recipient: Option<&'a str>,
     /// The ID of the request this is in response to.
@@ -107,9 +107,9 @@ impl<'a> SubjectConfirmationDataRef<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubjectConfirmationData {
     /// The earliest time instant at which the subject can be confirmed.
-    pub not_before: Option<DateTime<Utc>>,
+    pub not_before: Option<Timestamp>,
     /// The time instant at which the subject can no longer be confirmed.
-    pub not_on_or_after: Option<DateTime<Utc>>,
+    pub not_on_or_after: Option<Timestamp>,
     /// The URI to which the assertion must be delivered.
     pub recipient: Option<String>,
     /// The ID of the request this is in response to.

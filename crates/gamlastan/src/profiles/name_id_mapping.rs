@@ -6,7 +6,7 @@
 // Used to determine a common principal across SPs without revealing the
 // persistent identifier. Privacy is maintained via encryption.
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 use crate::core::assertion::issuer::Issuer;
 use crate::core::assertion::name_id::{NameId, NameIdOrEncryptedId, NameIdPolicy};
@@ -30,7 +30,7 @@ pub fn create_name_id_mapping_request(
     NameIdMappingRequest {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: destination.map(|s| s.to_string()),
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),
@@ -109,7 +109,7 @@ pub fn create_name_id_mapping_response(
     NameIdMappingResponse {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: None,
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),
@@ -200,7 +200,7 @@ mod tests {
         let response = NameIdMappingResponse {
             id: "_resp1".to_string(),
             version: SamlVersion::V2_0,
-            issue_instant: Utc::now(),
+            issue_instant: Timestamp::now(),
             destination: None,
             consent: None,
             issuer: None,

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use gamlastan::crypto::keys::loader;
 use gamlastan::crypto::{AlgorithmPolicy, Key, KeysManager};
@@ -89,17 +89,17 @@ impl Trust {
     }
 }
 
-/// A controllable clock; defaults to [`Utc::now`].
-type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+/// A controllable clock; defaults to [`Timestamp::now`].
+type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
 /// State for a static (single-entity) client backed by a file or URL.
 struct StaticState {
     entity_id: String,
     metadata: Option<EntityDescriptor>,
-    valid_until: Option<DateTime<Utc>>,
+    valid_until: Option<Timestamp>,
     /// Set only for URL-backed static metadata not yet loaded (lazy retry).
     source_url: Option<String>,
-    retry_after: DateTime<Utc>,
+    retry_after: Timestamp,
     retry_backoff: Duration,
 }
 
@@ -143,7 +143,7 @@ pub struct MdqClient<F = ReqwestFetcher> {
 }
 
 fn default_clock() -> Clock {
-    Arc::new(Utc::now)
+    Arc::new(Timestamp::now)
 }
 
 fn normalize_server_url(mut url: String) -> String {
@@ -279,10 +279,10 @@ impl<F: MetadataFetcher> MdqClient<F> {
         self
     }
 
-    /// Override the clock (for tests). Defaults to [`Utc::now`].
+    /// Override the clock (for tests). Defaults to [`Timestamp::now`].
     pub fn with_clock<C>(mut self, clock: C) -> Self
     where
-        C: Fn() -> DateTime<Utc> + Send + Sync + 'static,
+        C: Fn() -> Timestamp + Send + Sync + 'static,
     {
         self.clock = Arc::new(clock);
         self
@@ -339,7 +339,9 @@ impl<F: MetadataFetcher> MdqClient<F> {
             },
             Err(e) => {
                 log::error!("static MDQ metadata fetch failed, will retry lazily: {e}");
-                let retry_after = (self.clock)() + chrono_backoff(RETRY_BASE);
+                let retry_after = (self.clock)()
+                    .checked_add(RETRY_BASE)
+                    .unwrap_or(Timestamp::MAX);
                 StaticState {
                     entity_id,
                     metadata: None,
@@ -471,7 +473,7 @@ impl<F: MetadataFetcher> MdqClient<F> {
         if now < retry_after {
             return Err(MdqError::StaticUnavailable(format!(
                 "next retry at {}",
-                retry_after.to_rfc3339()
+                retry_after
             )));
         }
 
@@ -489,7 +491,7 @@ impl<F: MetadataFetcher> MdqClient<F> {
                 let mut s = lock(state);
                 let next = (s.retry_backoff * 2).min(RETRY_MAX);
                 s.retry_backoff = next;
-                s.retry_after = now + chrono_backoff(next);
+                s.retry_after = now.checked_add(next).unwrap_or(Timestamp::MAX);
                 Err(MdqError::StaticUnavailable(format!("fetch failed: {e}")))
             }
         }
@@ -528,23 +530,17 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Convert a backoff `Duration` into a `chrono::Duration`, clamped to the max.
-fn chrono_backoff(d: Duration) -> chrono::Duration {
-    chrono::Duration::from_std(d)
-        .unwrap_or_else(|_| chrono::Duration::seconds(RETRY_MAX.as_secs() as i64))
-}
-
-fn is_valid_at(valid_until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+fn is_valid_at(valid_until: Option<Timestamp>, now: Timestamp) -> bool {
     match valid_until {
         Some(valid_until) => now < valid_until,
         None => true,
     }
 }
 
-fn expired_metadata_error(valid_until: Option<DateTime<Utc>>) -> MdqError {
+fn expired_metadata_error(valid_until: Option<Timestamp>) -> MdqError {
     MdqError::Metadata(MetadataError::Expired(
         valid_until
-            .map(|valid_until| valid_until.to_rfc3339())
+            .map(|valid_until| valid_until.to_string())
             .unwrap_or_else(|| "unknown".to_string()),
     ))
 }

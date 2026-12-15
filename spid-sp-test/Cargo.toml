@@ -16,7 +16,7 @@ gamlastan = { workspace = true }
 gamlastan-actix = { workspace = true }
 actix-web = { workspace = true }
 serde = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 base64 = { workspace = true }
 rustls = { workspace = true }
 reqwest = { workspace = true }

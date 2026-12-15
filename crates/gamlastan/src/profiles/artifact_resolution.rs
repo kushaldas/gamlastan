@@ -5,7 +5,7 @@
 // ArtifactResolve/ArtifactResponse exchange over SOAP.
 // Mutually authenticated and integrity-protected (typically over TLS).
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 use crate::core::assertion::issuer::Issuer;
 use crate::core::identifiers::{SamlId, SamlVersion};
@@ -26,7 +26,7 @@ pub fn create_artifact_resolve(
     ArtifactResolve {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: destination.map(|s| s.to_string()),
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),
@@ -110,7 +110,7 @@ pub fn create_artifact_response(
     ArtifactResponse {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: None,
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),
@@ -130,7 +130,7 @@ pub fn create_artifact_response_error(
     ArtifactResponse {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: None,
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),

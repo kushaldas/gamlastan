@@ -17,7 +17,7 @@
 //!
 //! SAML Profiles Section 4.1.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// Extracted NameID components: (value, format, name_qualifier, sp_name_qualifier).
 type ExtractedNameId = (String, Option<String>, Option<String>, Option<String>);
@@ -93,7 +93,7 @@ pub fn create_authn_request(options: &AuthnRequestOptions) -> Result<AuthnReques
         base: RequestBase {
             id: SamlId::generate().as_str().to_string(),
             version: SamlVersion::V2_0,
-            issue_instant: Utc::now(),
+            issue_instant: Timestamp::now(),
             destination: options.destination.clone(),
             consent: None,
             issuer: Some(Issuer::entity(&options.sp_entity_id)),
@@ -173,7 +173,7 @@ pub fn process_response(
     acs_url: &str,
     expected_request_id: Option<&str>,
     expected_idp_entity_id: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<AuthnResult, ProfileError> {
     process_response_with_verified_signatures(
         response,
@@ -207,7 +207,7 @@ pub fn process_response_with_verified_signatures(
     expected_request_id: Option<&str>,
     expected_idp_entity_id: &str,
     verified_signed_ids: &[&str],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<AuthnResult, ProfileError> {
     // Check response status
     if !response.base.status.is_success() {
@@ -387,14 +387,14 @@ mod tests {
     use crate::core::protocol::response::ResponseBase;
     use crate::core::protocol::status::{Status, StatusCode};
     use crate::security::replay::InMemoryReplayCache;
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
 
     #[allow(dead_code)]
     fn make_test_assertion(
         sp_entity_id: &str,
         acs_url: &str,
         request_id: Option<&str>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Assertion {
         Assertion {
             id: SamlId::generate().as_str().to_string(),
@@ -415,7 +415,7 @@ mod tests {
                     name_id: None,
                     subject_confirmation_data: Some(SubjectConfirmationData {
                         not_before: None,
-                        not_on_or_after: Some(now + TimeDelta::minutes(5)),
+                        not_on_or_after: Some(now + SignedDuration::from_mins(5)),
                         recipient: Some(acs_url.to_string()),
                         in_response_to: request_id.map(|s| s.to_string()),
                         address: None,
@@ -424,8 +424,8 @@ mod tests {
                 }],
             }),
             conditions: Some(Conditions {
-                not_before: Some(now - TimeDelta::seconds(5)),
-                not_on_or_after: Some(now + TimeDelta::minutes(5)),
+                not_before: Some(now - SignedDuration::from_secs(5)),
+                not_on_or_after: Some(now + SignedDuration::from_mins(5)),
                 audience_restrictions: vec![AudienceRestriction {
                     audiences: vec![sp_entity_id.to_string()],
                 }],
@@ -436,7 +436,7 @@ mod tests {
             authn_statements: vec![AuthnStatement {
                 authn_instant: now,
                 session_index: Some("_session_1".to_string()),
-                session_not_on_or_after: Some(now + TimeDelta::hours(8)),
+                session_not_on_or_after: Some(now + SignedDuration::from_hours(8)),
                 subject_locality: None,
                 authn_context: AuthnContext {
                     authn_context_class_ref: Some(constants::AUTHN_CONTEXT_PASSWORD.to_string()),
@@ -455,7 +455,7 @@ mod tests {
             base: ResponseBase {
                 id: SamlId::generate().as_str().to_string(),
                 version: SamlVersion::V2_0,
-                issue_instant: Utc::now(),
+                issue_instant: Timestamp::now(),
                 destination: Some("https://sp.example.com/acs".to_string()),
                 consent: None,
                 issuer: Some(Issuer::entity("https://idp.example.com")),
@@ -604,7 +604,7 @@ mod tests {
             base: ResponseBase {
                 id: "_resp1".to_string(),
                 version: SamlVersion::V2_0,
-                issue_instant: Utc::now(),
+                issue_instant: Timestamp::now(),
                 destination: None,
                 consent: None,
                 issuer: None,
@@ -633,7 +633,7 @@ mod tests {
             "https://sp.example.com/acs",
             None,
             "https://idp.example.com",
-            Utc::now(),
+            Timestamp::now(),
         );
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -650,7 +650,7 @@ mod tests {
             base: ResponseBase {
                 id: "_resp1".to_string(),
                 version: SamlVersion::V2_0,
-                issue_instant: Utc::now(),
+                issue_instant: Timestamp::now(),
                 destination: None,
                 consent: None,
                 issuer: None,
@@ -672,7 +672,7 @@ mod tests {
             "https://sp.example.com/acs",
             None,
             "https://idp.example.com",
-            Utc::now(),
+            Timestamp::now(),
         );
         assert!(matches!(result, Err(ProfileError::NoAssertions)));
     }
@@ -683,7 +683,7 @@ mod tests {
             base: ResponseBase {
                 id: "_resp1".to_string(),
                 version: SamlVersion::V2_0,
-                issue_instant: Utc::now(),
+                issue_instant: Timestamp::now(),
                 destination: None,
                 consent: None,
                 issuer: None,
@@ -704,7 +704,7 @@ mod tests {
             "https://sp.example.com/acs",
             None,
             "https://idp.example.com",
-            Utc::now(),
+            Timestamp::now(),
         );
 
         assert!(matches!(result, Err(ProfileError::UnsolicitedNotAllowed)));
@@ -716,7 +716,7 @@ mod tests {
             base: ResponseBase {
                 id: "_resp1".to_string(),
                 version: SamlVersion::V2_0,
-                issue_instant: Utc::now(),
+                issue_instant: Timestamp::now(),
                 destination: None,
                 consent: None,
                 issuer: None,
@@ -740,7 +740,7 @@ mod tests {
             "https://sp.example.com/acs",
             None,
             "https://idp.example.com",
-            Utc::now(),
+            Timestamp::now(),
         );
 
         match result.unwrap_err() {
@@ -754,7 +754,7 @@ mod tests {
 
     #[test]
     fn test_process_response_rejects_require_encrypted_assertions_without_provenance() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let assertion = make_test_assertion(
             "https://sp.example.com",
             "https://sp.example.com/acs",
@@ -788,7 +788,7 @@ mod tests {
 
     #[test]
     fn test_process_response_rejects_unverified_assertion_signature_markup() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut assertion = make_test_assertion(
             "https://sp.example.com",
             "https://sp.example.com/acs",

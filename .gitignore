@@ -4,3 +4,8 @@ spid-sp-test/certs/*
 spid-sp-test/docker/*
 example-idp/certs/tls-cert.pem
 example-idp/certs/tls-key.pem
+
+# Downloaded federation fixture (just _ensure-edugain).
+/edugain-v2.xml
+/scripts/interop/__pycache__/
+/pyff-interop-results.json

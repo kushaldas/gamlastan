@@ -3,17 +3,17 @@
 // Per Errata:
 // - E79: SessionNotOnOrAfter = upper bound
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// Borrowed AuthnStatement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthnStatementRef<'a> {
     /// Time of authentication.
-    pub authn_instant: DateTime<Utc>,
+    pub authn_instant: Timestamp,
     /// Unique index for this session at the IdP.
     pub session_index: Option<&'a str>,
     /// Upper bound on session lifetime. Per E79: this is an upper bound.
-    pub session_not_on_or_after: Option<DateTime<Utc>>,
+    pub session_not_on_or_after: Option<Timestamp>,
     /// Subject locality information.
     pub subject_locality: Option<SubjectLocalityRef<'a>>,
     /// Authentication context.
@@ -37,11 +37,11 @@ impl<'a> AuthnStatementRef<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthnStatement {
     /// Time of authentication.
-    pub authn_instant: DateTime<Utc>,
+    pub authn_instant: Timestamp,
     /// Unique index for this session at the IdP.
     pub session_index: Option<String>,
     /// Upper bound on session lifetime. Per E79.
-    pub session_not_on_or_after: Option<DateTime<Utc>>,
+    pub session_not_on_or_after: Option<Timestamp>,
     /// Subject locality information.
     pub subject_locality: Option<SubjectLocality>,
     /// Authentication context.
@@ -117,11 +117,10 @@ pub struct AuthnContext {
 mod tests {
     use super::*;
     use crate::core::constants::AUTHN_CONTEXT_PASSWORD_PROTECTED_TRANSPORT;
-    use chrono::Utc;
 
     #[test]
     fn test_authn_statement_ref_to_owned() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let stmt_ref = AuthnStatementRef {
             authn_instant: now,
             session_index: Some("_session_1"),

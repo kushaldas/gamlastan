@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use regex::Regex;
 
 use crate::attribute_map::AttributeConverterSet;
@@ -126,8 +126,8 @@ type ValueRestriction = Option<Vec<Regex>>;
 #[derive(Debug, Clone, Default)]
 pub struct PolicyEntry {
     attribute_restrictions: Option<HashMap<String, ValueRestriction>>,
-    lifetime: Option<TimeDelta>,
-    session_lifetime: Option<TimeDelta>,
+    lifetime: Option<SignedDuration>,
+    session_lifetime: Option<SignedDuration>,
     nameid_format: Option<String>,
     supported_nameid_formats: Option<Vec<String>>,
     name_form: Option<String>,
@@ -178,7 +178,7 @@ impl PolicyEntry {
 
     /// Set the assertion lifetime (`Conditions`/`SubjectConfirmationData`
     /// `NotOnOrAfter`). A negative value is treated as zero when read.
-    pub fn with_lifetime(mut self, lifetime: TimeDelta) -> Self {
+    pub fn with_lifetime(mut self, lifetime: SignedDuration) -> Self {
         self.lifetime = Some(lifetime);
         self
     }
@@ -188,7 +188,7 @@ impl PolicyEntry {
     /// assertion lifetime (see [`ReleasePolicy::session_lifetime`]) rather
     /// than requiring every deployment to configure both. A negative value is
     /// treated as zero when read.
-    pub fn with_session_lifetime(mut self, lifetime: TimeDelta) -> Self {
+    pub fn with_session_lifetime(mut self, lifetime: SignedDuration) -> Self {
         self.session_lifetime = Some(lifetime);
         self
     }
@@ -509,10 +509,10 @@ impl ReleasePolicy {
     /// Assertion lifetime for the SP (default: 1 hour). A negative configured
     /// lifetime is treated as zero: it has no meaning, and a negative one would
     /// mint an assertion that is already expired.
-    pub fn lifetime(&self, sp_entity_id: &str) -> TimeDelta {
+    pub fn lifetime(&self, sp_entity_id: &str) -> SignedDuration {
         self.get(sp_entity_id, |e| e.lifetime)
-            .unwrap_or_else(|| TimeDelta::hours(1))
-            .max(TimeDelta::zero())
+            .unwrap_or_else(|| SignedDuration::from_hours(1))
+            .max(SignedDuration::ZERO)
     }
 
     /// SSO session lifetime for the SP (`AuthnStatement/@SessionNotOnOrAfter`).
@@ -526,19 +526,22 @@ impl ReleasePolicy {
     ///
     /// A negative configured session lifetime is treated as zero, as for
     /// [`lifetime`](Self::lifetime).
-    pub fn session_lifetime(&self, sp_entity_id: &str) -> TimeDelta {
+    pub fn session_lifetime(&self, sp_entity_id: &str) -> SignedDuration {
         self.get(sp_entity_id, |e| e.session_lifetime)
-            .map(|lifetime| lifetime.max(TimeDelta::zero()))
+            .map(|lifetime| lifetime.max(SignedDuration::ZERO))
             .unwrap_or_else(|| self.lifetime(sp_entity_id))
     }
 
     /// Assertion NotOnOrAfter for the SP (pysaml2 `not_on_or_after`).
     ///
-    /// A lifetime too long to add to `now` saturates at 9999-12-31T23:59:59Z, the
-    /// last date an `xs:dateTime` can carry, instead of panicking.
-    pub fn not_on_or_after(&self, sp_entity_id: &str, now: DateTime<Utc>) -> DateTime<Utc> {
-        now.checked_add_signed(self.lifetime(sp_entity_id))
-            .map_or_else(latest_wire_instant, |date| date.min(latest_wire_instant()))
+    /// A lifetime too long to add to `now` saturates at `9999-12-30T22:00:00Z`, the
+    /// last whole-second date `jiff::Timestamp` and `xs:dateTime` can carry, instead
+    /// of panicking.
+    pub fn not_on_or_after(&self, sp_entity_id: &str, now: Timestamp) -> Timestamp {
+        now.checked_add(self.lifetime(sp_entity_id)).map_or_else(
+            |_| latest_wire_instant(),
+            |date| date.min(latest_wire_instant()),
+        )
     }
 
     /// Signing targets for the SP (default: none configured, which
@@ -1235,12 +1238,12 @@ mod tests {
         );
         assert_eq!(
             policy.lifetime("https://sp.example.com"),
-            TimeDelta::hours(1)
+            SignedDuration::from_hours(1)
         );
         // Unset session lifetime falls back to the assertion lifetime.
         assert_eq!(
             policy.session_lifetime("https://sp.example.com"),
-            TimeDelta::hours(1)
+            SignedDuration::from_hours(1)
         );
         assert!(policy.fail_on_missing_requested("https://sp.example.com"));
         assert_eq!(
@@ -1253,16 +1256,16 @@ mod tests {
     fn test_session_lifetime_independent_of_assertion_lifetime() {
         let policy = ReleasePolicy::with_default(
             PolicyEntry::new()
-                .with_lifetime(TimeDelta::minutes(5))
-                .with_session_lifetime(TimeDelta::hours(8)),
+                .with_lifetime(SignedDuration::from_mins(5))
+                .with_session_lifetime(SignedDuration::from_hours(8)),
         );
         assert_eq!(
             policy.lifetime("https://sp.example.com"),
-            TimeDelta::minutes(5)
+            SignedDuration::from_mins(5)
         );
         assert_eq!(
             policy.session_lifetime("https://sp.example.com"),
-            TimeDelta::hours(8)
+            SignedDuration::from_hours(8)
         );
     }
 
@@ -1566,36 +1569,36 @@ mod tests {
         let mut policy = ReleasePolicy::new();
         policy.insert(
             DEFAULT_ENTRY,
-            PolicyEntry::new().with_lifetime(TimeDelta::hours(1)),
+            PolicyEntry::new().with_lifetime(SignedDuration::from_hours(1)),
         );
         policy.insert(
             "http://www.swamid.se/",
-            PolicyEntry::new().with_lifetime(TimeDelta::minutes(10)),
+            PolicyEntry::new().with_lifetime(SignedDuration::from_mins(10)),
         );
         policy.insert(
             "https://special.example.com",
-            PolicyEntry::new().with_lifetime(TimeDelta::minutes(5)),
+            PolicyEntry::new().with_lifetime(SignedDuration::from_mins(5)),
         );
 
         // SP with a SWAMID registration authority but no own entry -> RA entry.
         policy.set_registration_authority("https://sp.swamid.example", "http://www.swamid.se/");
         assert_eq!(
             policy.lifetime("https://sp.swamid.example"),
-            TimeDelta::minutes(10)
+            SignedDuration::from_mins(10)
         );
 
         // SP with its own entry -> own entry wins over the RA entry.
         policy.set_registration_authority("https://special.example.com", "http://www.swamid.se/");
         assert_eq!(
             policy.lifetime("https://special.example.com"),
-            TimeDelta::minutes(5)
+            SignedDuration::from_mins(5)
         );
 
         // SP with an unknown registration authority -> falls through to default.
         policy.set_registration_authority("https://other.example", "http://other.federation/");
         assert_eq!(
             policy.lifetime("https://other.example"),
-            TimeDelta::hours(1)
+            SignedDuration::from_hours(1)
         );
     }
 
@@ -1607,11 +1610,11 @@ mod tests {
         let mut policy = ReleasePolicy::new();
         policy.insert(
             DEFAULT_ENTRY,
-            PolicyEntry::new().with_lifetime(TimeDelta::hours(1)),
+            PolicyEntry::new().with_lifetime(SignedDuration::from_hours(1)),
         );
         policy.insert(
             "http://www.swamid.se/",
-            PolicyEntry::new().with_lifetime(TimeDelta::minutes(10)),
+            PolicyEntry::new().with_lifetime(SignedDuration::from_mins(10)),
         );
         // SP entry exists but sets only the NameID format, not the lifetime.
         policy.insert(
@@ -1628,7 +1631,7 @@ mod tests {
         // The unset lifetime falls through to `default` (1h), NOT the RA's 10m.
         assert_eq!(
             policy.lifetime("https://sp.swamid.example"),
-            TimeDelta::hours(1)
+            SignedDuration::from_hours(1)
         );
     }
 
@@ -1662,12 +1665,12 @@ mod tests {
         let mut policy = ReleasePolicy::new();
         policy.insert(
             "http://www.swamid.se/",
-            PolicyEntry::new().with_lifetime(TimeDelta::minutes(10)),
+            PolicyEntry::new().with_lifetime(SignedDuration::from_mins(10)),
         );
         policy.register_sp_metadata(&entity);
         assert_eq!(
             policy.lifetime("https://sp.swamid.example"),
-            TimeDelta::minutes(10)
+            SignedDuration::from_mins(10)
         );
     }
 
@@ -1910,7 +1913,6 @@ mod tests {
 #[cfg(test)]
 mod lifetime_tests {
     use super::*;
-    use chrono::TimeZone;
 
     const SP: &str = "https://sp.example.org/sp";
 
@@ -1918,49 +1920,53 @@ mod lifetime_tests {
     fn a_negative_lifetime_is_read_as_zero() {
         let policy = ReleasePolicy::with_default(
             PolicyEntry::new()
-                .with_lifetime(TimeDelta::seconds(-60))
-                .with_session_lifetime(TimeDelta::hours(-8)),
+                .with_lifetime(SignedDuration::from_secs(-60))
+                .with_session_lifetime(SignedDuration::from_hours(-8)),
         );
-        assert_eq!(policy.lifetime(SP), TimeDelta::zero());
-        assert_eq!(policy.session_lifetime(SP), TimeDelta::zero());
+        assert_eq!(policy.lifetime(SP), SignedDuration::ZERO);
+        assert_eq!(policy.session_lifetime(SP), SignedDuration::ZERO);
     }
 
     #[test]
     fn the_session_lifetime_falls_back_to_the_assertion_lifetime_without_going_negative() {
-        let policy =
-            ReleasePolicy::with_default(PolicyEntry::new().with_lifetime(TimeDelta::seconds(-60)));
-        assert_eq!(policy.session_lifetime(SP), TimeDelta::zero());
+        let policy = ReleasePolicy::with_default(
+            PolicyEntry::new().with_lifetime(SignedDuration::from_secs(-60)),
+        );
+        assert_eq!(policy.session_lifetime(SP), SignedDuration::ZERO);
         // An ordinary one still falls back unchanged.
-        let policy =
-            ReleasePolicy::with_default(PolicyEntry::new().with_lifetime(TimeDelta::minutes(5)));
-        assert_eq!(policy.session_lifetime(SP), TimeDelta::minutes(5));
+        let policy = ReleasePolicy::with_default(
+            PolicyEntry::new().with_lifetime(SignedDuration::from_mins(5)),
+        );
+        assert_eq!(policy.session_lifetime(SP), SignedDuration::from_mins(5));
     }
 
     #[test]
     fn not_on_or_after_saturates_instead_of_panicking() {
-        let now = Utc
-            .with_ymd_and_hms(2026, 11, 2, 12, 0, 0)
-            .single()
+        let now = jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::date(2026, 11, 2).at(12, 0, 0, 0))
             .unwrap();
         let entry =
             |lifetime| ReleasePolicy::with_default(PolicyEntry::new().with_lifetime(lifetime));
 
         // Ordinary.
         assert_eq!(
-            entry(TimeDelta::minutes(5)).not_on_or_after(SP, now),
-            now + TimeDelta::minutes(5)
+            entry(SignedDuration::from_mins(5)).not_on_or_after(SP, now),
+            now + SignedDuration::from_mins(5)
         );
-        // Past what `chrono` holds: this used to panic.
+        // Past what `jiff` holds: saturates rather than panicking.
         assert_eq!(
-            entry(TimeDelta::seconds(9_000_000_000_000)).not_on_or_after(SP, now),
+            entry(SignedDuration::from_secs(9_000_000_000_000)).not_on_or_after(SP, now),
             latest_wire_instant()
         );
-        // Within `chrono` but past year 9999, which an xs:dateTime cannot carry.
+        // Past year 9999, which an xs:dateTime cannot carry.
         assert_eq!(
-            entry(TimeDelta::seconds(300_000_000_000)).not_on_or_after(SP, now),
+            entry(SignedDuration::from_secs(300_000_000_000)).not_on_or_after(SP, now),
             latest_wire_instant()
         );
         // A negative lifetime is zero, so the assertion expires at `now`.
-        assert_eq!(entry(TimeDelta::seconds(-60)).not_on_or_after(SP, now), now);
+        assert_eq!(
+            entry(SignedDuration::from_secs(-60)).not_on_or_after(SP, now),
+            now
+        );
     }
 }

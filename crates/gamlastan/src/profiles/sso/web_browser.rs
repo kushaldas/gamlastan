@@ -9,7 +9,7 @@
 
 use crate::core::assertion::attribute::{Attribute, AttributeStatement};
 use crate::core::assertion::authn::{AuthnContext, AuthnStatement};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// Result of a successful SSO authentication (SP-side).
 ///
@@ -33,10 +33,10 @@ pub struct AuthnResult {
     pub session_index: Option<String>,
 
     /// When the session expires (E79: upper bound).
-    pub session_not_on_or_after: Option<DateTime<Utc>>,
+    pub session_not_on_or_after: Option<Timestamp>,
 
     /// The authentication instant.
-    pub authn_instant: DateTime<Utc>,
+    pub authn_instant: Timestamp,
 
     /// The authentication context class reference.
     pub authn_context_class_ref: Option<String>,
@@ -132,7 +132,7 @@ pub struct ResponseOptions {
     pub acs_url: String,
 
     /// How long the assertion should be valid (seconds from now). A value too large
-    /// to add to the issue instant saturates at 9999-12-31T23:59:59Z, the last date
+    /// to add to the issue instant saturates at 9999-12-30T22:00:00Z, the last date
     /// an `xs:dateTime` can carry.
     pub assertion_lifetime_seconds: u64,
 
@@ -140,7 +140,7 @@ pub struct ResponseOptions {
     pub session_index: Option<String>,
 
     /// Session expiry (E79).
-    pub session_not_on_or_after: Option<DateTime<Utc>>,
+    pub session_not_on_or_after: Option<Timestamp>,
 
     /// The authn context class ref for the AuthnStatement.
     pub authn_context_class_ref: Option<String>,
@@ -165,7 +165,7 @@ pub struct ResponseOptions {
 /// authentication freshness (`AuthnStatement/@AuthnInstant`) to SPs that
 /// enforce it (e.g. via `RequestedAuthnContext` or `ForceAuthn`).
 ///
-/// Named fields are used -- rather than two positional `DateTime<Utc>`
+/// Named fields are used -- rather than two positional `Timestamp`
 /// arguments on the builder -- so the two instants cannot be silently
 /// transposed at a call site. See ADR 0025.
 #[derive(Debug, Clone, Copy)]
@@ -173,12 +173,12 @@ pub struct ResponseTimes {
     /// When the Response/Assertion document is generated. Drives the Response
     /// and Assertion `IssueInstant`, `Conditions/@NotBefore`, and every
     /// `NotOnOrAfter` (computed as issue instant + lifetime).
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
 
     /// When the principal authenticated to the IdP -- possibly from a reused SSO
     /// session, hence possibly earlier than `issue_instant`. Drives
     /// `AuthnStatement/@AuthnInstant`.
-    pub authn_instant: DateTime<Utc>,
+    pub authn_instant: Timestamp,
 }
 
 impl ResponseTimes {
@@ -186,7 +186,7 @@ impl ResponseTimes {
     /// response is generated (a fresh login). Reproduces the historical
     /// single-`now` behaviour for callers that do not track a separate
     /// authentication time.
-    pub fn at(now: DateTime<Utc>) -> Self {
+    pub fn at(now: Timestamp) -> Self {
         Self {
             issue_instant: now,
             authn_instant: now,
@@ -215,9 +215,7 @@ pub fn extract_session_index(authn_statements: &[AuthnStatement]) -> Option<&str
 }
 
 /// Extract session not-on-or-after from the first AuthnStatement.
-pub fn extract_session_not_on_or_after(
-    authn_statements: &[AuthnStatement],
-) -> Option<DateTime<Utc>> {
+pub fn extract_session_not_on_or_after(authn_statements: &[AuthnStatement]) -> Option<Timestamp> {
     authn_statements
         .first()
         .and_then(|stmt| stmt.session_not_on_or_after)
@@ -274,7 +272,7 @@ mod tests {
     #[test]
     fn test_extract_session_index() {
         let stmts = vec![AuthnStatement {
-            authn_instant: Utc::now(),
+            authn_instant: Timestamp::now(),
             session_index: Some("_session_abc".to_string()),
             session_not_on_or_after: None,
             subject_locality: None,

@@ -86,7 +86,7 @@ fn fixture(id: &str, subject: &str, session_index: &str) -> Assertion {
     Assertion {
         id: id.to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         issuer: Issuer::entity(IDP),
         has_signature: false,
         subject: Some(Subject {
@@ -101,14 +101,14 @@ fn fixture(id: &str, subject: &str, session_index: &str) -> Assertion {
         }),
         conditions: Some(Conditions {
             not_before: None,
-            not_on_or_after: Some(Utc::now() + chrono::TimeDelta::hours(1)),
+            not_on_or_after: Some(Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             audience_restrictions: vec![],
             one_time_use: false,
             proxy_restriction: None,
         }),
         advice: None,
         authn_statements: vec![AuthnStatement {
-            authn_instant: Utc::now(),
+            authn_instant: Timestamp::now(),
             session_index: Some(session_index.to_string()),
             session_not_on_or_after: None,
             subject_locality: None,
@@ -331,7 +331,7 @@ fn store_then_get_round_trips<S: AssertionStore>(s: &S) -> Outcome {
             .conditions
             .as_ref()
             .and_then(|c| c.not_on_or_after)
-            .is_some_and(|got| (got - expected).num_seconds().abs() <= 1);
+            .is_some_and(|got| got.duration_since(expected).as_secs().abs() <= 1);
         if !kept {
             return Err(format!(
                 "{path} lost or changed the assertion's Conditions NotOnOrAfter (within one \

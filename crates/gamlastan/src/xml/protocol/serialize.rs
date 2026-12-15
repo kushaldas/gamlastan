@@ -69,7 +69,7 @@ struct RequestStartParams<'a> {
     element_name: &'a str,
     id: &'a str,
     version: crate::core::identifiers::SamlVersion,
-    issue_instant: &'a chrono::DateTime<chrono::Utc>,
+    issue_instant: &'a jiff::Timestamp,
     destination: Option<&'a str>,
     consent: Option<&'a str>,
     extra_attrs: &'a [(&'a str, &'a str)],

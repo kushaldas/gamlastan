@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use actix_web::{web, HttpRequest, HttpResponse};
-use chrono::Utc;
+use jiff::Timestamp;
 
 use gamlastan::bindings::redirect::RedirectEncodeParams;
 use gamlastan::bindings::relay_state::RelayState;
@@ -48,6 +48,20 @@ pub struct SpSigningContext {
     pub signer: SamlSigner,
     /// The signature algorithm URI (e.g., `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`).
     pub sig_algorithm: String,
+}
+
+impl SpSigningContext {
+    /// Derive or validate the Redirect method against the active signing key.
+    pub fn try_new(
+        signer: SamlSigner,
+        method: Option<gamlastan::crypto::SignatureMethod>,
+    ) -> Result<Self, gamlastan::crypto::CryptoError> {
+        let sig_algorithm = signer.signature_method_uri_for(method)?.to_string();
+        Ok(Self {
+            signer,
+            sig_algorithm,
+        })
+    }
 }
 
 /// Participant identity obtained from the authenticated local SP session for
@@ -322,7 +336,7 @@ async fn sp_acs(
         .map(|id| id.to_string());
 
     // Validate the Response
-    let now = Utc::now();
+    let now = Timestamp::now();
     let authn_result = sp_profile::process_response_with_verified_signatures(
         &response,
         &config.security,
@@ -851,7 +865,7 @@ async fn sp_slo(
             >(&doc)?;
             let logout_req = req_ref.to_owned();
 
-            let now = Utc::now();
+            let now = Timestamp::now();
             verify_slo_message_signature(
                 &msg,
                 xml_str,
@@ -1046,7 +1060,6 @@ mod tests {
     use super::*;
     use crate::extractors::{RedirectSignatureData, SamlBinding};
     use base64::Engine;
-    use chrono::TimeDelta;
     use gamlastan::core::assertion::authn::{AuthnContext, AuthnStatement};
     use gamlastan::core::assertion::conditions::{AudienceRestriction, Conditions};
     use gamlastan::core::assertion::issuer::Issuer;
@@ -1069,6 +1082,7 @@ mod tests {
     use gamlastan::security::config::SecurityConfig;
     use gamlastan::security::replay::InMemoryReplayCache;
     use gamlastan::xml::deserialize::parse_saml;
+    use jiff::SignedDuration;
 
     const SIGN_CERT_PEM: &str = include_str!("../../gamlastan-mdq/tests/fixtures/sign-cert.pem");
     const SIGN_KEY_PEM: &[u8] = include_bytes!("../../gamlastan-mdq/tests/fixtures/sign-key.pem");
@@ -1179,6 +1193,14 @@ mod tests {
         SamlSigner::new(keys)
     }
 
+    #[test]
+    fn checked_signing_context_rejects_an_incompatible_override() {
+        use gamlastan::crypto::SignatureMethod;
+        let context = SpSigningContext::try_new(test_signer(), None).unwrap();
+        assert_eq!(context.sig_algorithm, SignatureMethod::RsaSha256.uri());
+        assert!(SpSigningContext::try_new(test_signer(), Some(SignatureMethod::MlDsa44)).is_err());
+    }
+
     fn test_sp_signing_context() -> web::Data<Arc<SpSigningContext>> {
         web::Data::new(Arc::new(SpSigningContext {
             signer: test_signer(),
@@ -1234,7 +1256,7 @@ mod tests {
         format!("{}{}{}", &xml[..issuer_end], template, &xml[issuer_end..])
     }
 
-    fn make_test_assertion(id: &str, name_id: &str, now: chrono::DateTime<Utc>) -> Assertion {
+    fn make_test_assertion(id: &str, name_id: &str, now: Timestamp) -> Assertion {
         Assertion {
             id: id.to_string(),
             version: SamlVersion::V2_0,
@@ -1254,7 +1276,7 @@ mod tests {
                     name_id: None,
                     subject_confirmation_data: Some(SubjectConfirmationData {
                         not_before: None,
-                        not_on_or_after: Some(now + TimeDelta::minutes(5)),
+                        not_on_or_after: Some(now + SignedDuration::from_mins(5)),
                         recipient: Some("https://sp.example.com/acs".to_string()),
                         in_response_to: None,
                         address: None,
@@ -1263,8 +1285,8 @@ mod tests {
                 }],
             }),
             conditions: Some(Conditions {
-                not_before: Some(now - TimeDelta::seconds(5)),
-                not_on_or_after: Some(now + TimeDelta::minutes(5)),
+                not_before: Some(now - SignedDuration::from_secs(5)),
+                not_on_or_after: Some(now + SignedDuration::from_mins(5)),
                 audience_restrictions: vec![AudienceRestriction {
                     audiences: vec!["https://sp.example.com".to_string()],
                 }],
@@ -1275,7 +1297,7 @@ mod tests {
             authn_statements: vec![AuthnStatement {
                 authn_instant: now,
                 session_index: Some("_session".to_string()),
-                session_not_on_or_after: Some(now + TimeDelta::hours(8)),
+                session_not_on_or_after: Some(now + SignedDuration::from_hours(8)),
                 subject_locality: None,
                 authn_context: AuthnContext {
                     authn_context_class_ref: Some(constants::AUTHN_CONTEXT_PASSWORD.to_string()),
@@ -1291,7 +1313,7 @@ mod tests {
     fn make_test_response(
         response_id: &str,
         assertions: Vec<Assertion>,
-        now: chrono::DateTime<Utc>,
+        now: Timestamp,
     ) -> Response {
         Response {
             base: ResponseBase {
@@ -1412,7 +1434,7 @@ mod tests {
         let response = LogoutResponse {
             id: "_logout_resp".to_string(),
             version: gamlastan::core::identifiers::SamlVersion::V2_0,
-            issue_instant: Utc::now(),
+            issue_instant: Timestamp::now(),
             destination: Some(config.slo_url.clone()),
             consent: None,
             issuer: Some(Issuer::entity("https://idp.example.com")),
@@ -1483,7 +1505,7 @@ mod tests {
 
     #[test]
     fn test_acs_rejects_tampered_response_signature() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let response = make_test_response(
             "_response",
             vec![make_test_assertion("_assertion", "user@example.com", now)],
@@ -1504,7 +1526,7 @@ mod tests {
 
     #[test]
     fn test_acs_response_signature_does_not_satisfy_assertion_signature_requirement() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let response = make_test_response(
             "_response",
             vec![make_test_assertion("_assertion", "user@example.com", now)],
@@ -1546,7 +1568,7 @@ mod tests {
 
     #[test]
     fn test_acs_wrapping_rejects_unsigned_consumed_assertion() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let response = make_test_response(
             "_response",
             vec![
@@ -1600,7 +1622,7 @@ mod tests {
         // the spid-sp-test conformance tool emit). verify_enveloped reports only
         // the first (Response) signature; verify_all_enveloped must report both so
         // the consumed assertion can be bound to its OWN signature.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let response = make_test_response(
             "_response",
             vec![make_test_assertion("_assertion", "user@example.com", now)],
@@ -1685,7 +1707,7 @@ mod tests {
 
     #[test]
     fn test_acs_ignores_inline_key_info_without_matching_metadata_trust() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let response = make_test_response(
             "_response",
             vec![make_test_assertion("_assertion", "user@example.com", now)],
@@ -1810,7 +1832,7 @@ mod tests {
         let response = LogoutResponse {
             id: "_logout_resp".to_string(),
             version: gamlastan::core::identifiers::SamlVersion::V2_0,
-            issue_instant: Utc::now(),
+            issue_instant: Timestamp::now(),
             destination: Some(config.slo_url.clone()),
             consent: None,
             issuer: Some(Issuer::entity("https://idp.example.com")),

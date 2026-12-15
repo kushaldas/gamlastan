@@ -17,7 +17,7 @@
 //!
 //! SAML Profiles Section 4.1.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::core::assertion::attribute::{Attribute, AttributeStatement};
 use crate::core::assertion::authn::{AuthnContext, AuthnStatement, SubjectLocality};
@@ -336,13 +336,13 @@ pub fn create_response(
     // Everything except AuthnInstant derives from the document issue instant.
     let now = times.issue_instant;
     // The lifetime is the caller's. One that does not fit a duration, or that runs
-    // past the last date an `xs:dateTime` can carry (9999-12-31T23:59:59Z),
+    // past the last date an `xs:dateTime` can carry (9999-12-30T22:00:00Z),
     // saturates at that date instead of panicking - or, above `i64::MAX`, wrapping
     // negative into an assertion that is already expired. `idp::orchestrator`
     // refuses such a lifetime before it gets here.
     let not_on_or_after = i64::try_from(options.assertion_lifetime_seconds)
         .ok()
-        .and_then(TimeDelta::try_seconds)
+        .map(SignedDuration::from_secs)
         .and_then(|lifetime| checked_wire_add(now, lifetime))
         .unwrap_or_else(latest_wire_instant);
 
@@ -448,7 +448,7 @@ pub fn create_error_response(
     in_response_to: Option<&str>,
     acs_url: &str,
     status: Status,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Response {
     Response {
         base: ResponseBase {
@@ -574,7 +574,7 @@ pub fn create_unsolicited_response(
     authn_context_class_ref: Option<&str>,
     assertion_lifetime_seconds: u64,
     session_index: Option<&str>,
-    session_not_on_or_after: Option<DateTime<Utc>>,
+    session_not_on_or_after: Option<Timestamp>,
     client_address: Option<&str>,
     times: ResponseTimes,
 ) -> Response {
@@ -1043,7 +1043,7 @@ mod tests {
             base: RequestBase {
                 id: "_req123".to_string(),
                 version: SamlVersion::V2_0,
-                issue_instant: Utc::now(),
+                issue_instant: Timestamp::now(),
                 destination: Some("https://idp.example.com/sso".to_string()),
                 consent: None,
                 issuer: Some(Issuer::entity("https://sp.example.com")),
@@ -1418,7 +1418,7 @@ mod tests {
     /// `i64::MAX` the `as i64` cast wrapped negative, minting an expired assertion.
     #[test]
     fn test_create_response_saturates_an_unrepresentable_lifetime() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let name_id = NameId {
             value: "user@example.com".to_string(),
             format: Some(constants::NAMEID_EMAIL.to_string()),
@@ -1448,12 +1448,10 @@ mod tests {
                 "{seconds} seconds"
             );
 
-            // The saturated date has to survive the document: chrono's own last date
-            // is written as `+262142-12-31...`, which is not an xs:dateTime and which
-            // this crate's parser rejects.
+            // The saturated date has to survive the document round trip as a valid xs:dateTime.
             let xml = response.to_xml_string().unwrap();
             assert!(
-                xml.contains(r#"NotOnOrAfter="9999-12-31T23:59:59Z""#),
+                xml.contains(r#"NotOnOrAfter="9999-12-30T22:00:00Z""#),
                 "{xml}"
             );
             let doc = crate::xml::parse_secure(&xml).unwrap();
@@ -1493,13 +1491,13 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .not_on_or_after,
-            Some(now + TimeDelta::seconds(300))
+            Some(now + SignedDuration::from_secs(300))
         );
     }
 
     #[test]
     fn test_create_response() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let options = ResponseOptions {
             idp_entity_id: "https://idp.example.com".to_string(),
             in_response_to: Some("_req123".to_string()),
@@ -1507,7 +1505,7 @@ mod tests {
             acs_url: "https://sp.example.com/acs".to_string(),
             assertion_lifetime_seconds: 300,
             session_index: Some("_sess1".to_string()),
-            session_not_on_or_after: Some(now + TimeDelta::hours(8)),
+            session_not_on_or_after: Some(now + SignedDuration::from_hours(8)),
             authn_context_class_ref: Some(constants::AUTHN_CONTEXT_PASSWORD.to_string()),
             client_address: Some("192.168.1.100".to_string()),
             attributes: vec![Attribute {
@@ -1588,8 +1586,8 @@ mod tests {
         // A reused SSO session: the principal authenticated earlier than the
         // response is generated. AuthnInstant must reflect the earlier time
         // while every issue/validity instant tracks document generation.
-        let issued = Utc::now();
-        let authenticated = issued - TimeDelta::hours(2);
+        let issued = Timestamp::now();
+        let authenticated = issued - SignedDuration::from_hours(2);
         let options = ResponseOptions {
             idp_entity_id: "https://idp.example.com".to_string(),
             in_response_to: Some("_req123".to_string()),
@@ -1628,7 +1626,7 @@ mod tests {
         assert_eq!(conditions.not_before, Some(issued));
         assert_eq!(
             conditions.not_on_or_after,
-            Some(issued + TimeDelta::seconds(300))
+            Some(issued + SignedDuration::from_secs(300))
         );
         // AuthnInstant reflects the (earlier) authentication time.
         assert_eq!(assertion.authn_statements[0].authn_instant, authenticated);
@@ -1636,7 +1634,7 @@ mod tests {
 
     #[test]
     fn test_create_error_response() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let status = Status::with_sub_status(
             constants::STATUS_REQUESTER,
             constants::STATUS_INVALID_NAMEID_POLICY,
@@ -1676,7 +1674,7 @@ mod tests {
 
     #[test]
     fn test_create_unsolicited_response() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let name_id = NameId {
             value: "user@example.com".to_string(),
             format: Some(constants::NAMEID_EMAIL.to_string()),

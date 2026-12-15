@@ -3,15 +3,15 @@
 // Per Errata:
 // - E46: AudienceRestriction - OR within each, AND across multiple
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// Borrowed Conditions element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConditionsRef<'a> {
     /// Earliest time the assertion is valid.
-    pub not_before: Option<DateTime<Utc>>,
+    pub not_before: Option<Timestamp>,
     /// Time at which the assertion expires.
-    pub not_on_or_after: Option<DateTime<Utc>>,
+    pub not_on_or_after: Option<Timestamp>,
     /// Audience restrictions. Per E46: OR within each, AND across multiple.
     pub audience_restrictions: Vec<AudienceRestrictionRef<'a>>,
     /// OneTimeUse condition.
@@ -41,9 +41,9 @@ impl<'a> ConditionsRef<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conditions {
     /// Earliest time the assertion is valid.
-    pub not_before: Option<DateTime<Utc>>,
+    pub not_before: Option<Timestamp>,
     /// Time at which the assertion expires.
-    pub not_on_or_after: Option<DateTime<Utc>>,
+    pub not_on_or_after: Option<Timestamp>,
     /// Audience restrictions. Per E46: OR within each, AND across multiple.
     pub audience_restrictions: Vec<AudienceRestriction>,
     /// OneTimeUse condition.

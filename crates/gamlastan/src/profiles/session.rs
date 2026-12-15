@@ -3,7 +3,7 @@
 // Provides a SessionStore trait for IdPs to track session participants
 // and propagate logout requests.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::name_id::NameId;
 use crate::core::constants::NAMEID_UNSPECIFIED;
@@ -40,7 +40,7 @@ pub struct SessionParticipant {
     pub slo_binding: Option<String>,
 
     /// When this participant's session expires (E79: upper bound).
-    pub session_not_on_or_after: Option<DateTime<Utc>>,
+    pub session_not_on_or_after: Option<Timestamp>,
 }
 
 /// A SAML session tracked by the IdP.
@@ -56,13 +56,13 @@ pub struct SamlSession {
     pub principal_name_id_format: Option<String>,
 
     /// Authentication instant.
-    pub authn_instant: DateTime<Utc>,
+    pub authn_instant: Timestamp,
 
     /// Authentication context class reference.
     pub authn_context_class_ref: Option<String>,
 
     /// Session expiry (E79: upper bound).
-    pub session_not_on_or_after: Option<DateTime<Utc>>,
+    pub session_not_on_or_after: Option<Timestamp>,
 
     /// All SPs that participate in this session.
     pub participants: Vec<SessionParticipant>,
@@ -263,7 +263,7 @@ impl SessionStore for InMemorySessionStore {
     }
 
     fn cleanup_expired(&self) {
-        let now = Utc::now();
+        let now = Timestamp::now();
         self.sessions.lock().unwrap().retain(|_, session| {
             session
                 .session_not_on_or_after
@@ -300,7 +300,7 @@ fn participant_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
 
     fn make_participant(entity_id: &str) -> SessionParticipant {
         SessionParticipant {
@@ -322,9 +322,9 @@ mod tests {
             session_index: index.to_string(),
             principal_name_id: "user@example.com".to_string(),
             principal_name_id_format: None,
-            authn_instant: Utc::now(),
+            authn_instant: Timestamp::now(),
             authn_context_class_ref: None,
-            session_not_on_or_after: Some(Utc::now() + TimeDelta::hours(8)),
+            session_not_on_or_after: Some(Timestamp::now() + SignedDuration::from_hours(8)),
             participants: vec![],
         }
     }
@@ -593,7 +593,7 @@ mod tests {
         let store = InMemorySessionStore::new();
 
         let mut expired = make_session("_expired");
-        expired.session_not_on_or_after = Some(Utc::now() - TimeDelta::hours(1));
+        expired.session_not_on_or_after = Some(Timestamp::now() - SignedDuration::from_hours(1));
         store.create_session(expired);
 
         store.create_session(make_session("_active"));

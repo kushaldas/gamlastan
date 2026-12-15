@@ -904,8 +904,10 @@ mod tests {
 
     #[test]
     fn test_x509_certificates_der_edugain_fragment_without_inline_namespace() {
-        let xml = include_str!("../../../../../edugain-v2.xml");
-        let doc = uppsala::parse(xml).unwrap();
+        // Keep the large downloaded aggregate out of the test executable.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../edugain-v2.xml");
+        let xml = std::fs::read_to_string(path).expect("run `just _ensure-edugain` before tests");
+        let doc = uppsala::parse(&xml).unwrap();
         let entities: EntitiesDescriptorRef<'_> = parse_saml(&doc).unwrap();
         let key_descriptor = first_idp_key_descriptor_without_inline_ds(&entities)
             .expect("expected eduGAIN IdP KeyInfo without inline ds namespace");

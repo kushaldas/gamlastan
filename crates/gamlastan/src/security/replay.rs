@@ -6,7 +6,7 @@
 //! for tests and single-process deployments; multi-instance deployments should
 //! implement the trait over shared storage.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -20,7 +20,7 @@ pub trait ReplayCache: Send + Sync {
     ///
     /// Returns `true` if the ID is new (not a replay).
     /// Returns `false` if the ID was already seen (replay detected).
-    fn check_and_insert(&self, id: &str, expiry: DateTime<Utc>) -> bool;
+    fn check_and_insert(&self, id: &str, expiry: Timestamp) -> bool;
 
     /// Remove expired entries from the cache.
     fn cleanup(&self);
@@ -36,8 +36,8 @@ pub struct InMemoryReplayCache {
 
 #[derive(Default)]
 struct ReplayState {
-    entries: HashMap<String, DateTime<Utc>>,
-    next_expiry: Option<DateTime<Utc>>,
+    entries: HashMap<String, Timestamp>,
+    next_expiry: Option<Timestamp>,
 }
 
 impl InMemoryReplayCache {
@@ -66,9 +66,9 @@ impl Default for InMemoryReplayCache {
 }
 
 impl ReplayCache for InMemoryReplayCache {
-    fn check_and_insert(&self, id: &str, expiry: DateTime<Utc>) -> bool {
+    fn check_and_insert(&self, id: &str, expiry: Timestamp) -> bool {
         let mut state = self.state.lock().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Ready handlers insert automatically but do not have a maintenance
         // loop. Use the earliest known expiry to avoid scanning the live map on
@@ -105,7 +105,7 @@ impl ReplayCache for InMemoryReplayCache {
 
     fn cleanup(&self) {
         let mut state = self.state.lock().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         state.entries.retain(|_, expiry| *expiry > now);
         state.next_expiry = state.entries.values().copied().min();
     }
@@ -114,19 +114,19 @@ impl ReplayCache for InMemoryReplayCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
 
     #[test]
     fn test_new_id_accepted() {
         let cache = InMemoryReplayCache::new();
-        let expiry = Utc::now() + TimeDelta::seconds(300);
+        let expiry = Timestamp::now() + SignedDuration::from_secs(300);
         assert!(cache.check_and_insert("_assertion_1", expiry));
     }
 
     #[test]
     fn test_duplicate_id_rejected() {
         let cache = InMemoryReplayCache::new();
-        let expiry = Utc::now() + TimeDelta::seconds(300);
+        let expiry = Timestamp::now() + SignedDuration::from_secs(300);
         assert!(cache.check_and_insert("_assertion_1", expiry));
         assert!(!cache.check_and_insert("_assertion_1", expiry));
     }
@@ -134,7 +134,7 @@ mod tests {
     #[test]
     fn test_different_ids_accepted() {
         let cache = InMemoryReplayCache::new();
-        let expiry = Utc::now() + TimeDelta::seconds(300);
+        let expiry = Timestamp::now() + SignedDuration::from_secs(300);
         assert!(cache.check_and_insert("_assertion_1", expiry));
         assert!(cache.check_and_insert("_assertion_2", expiry));
     }
@@ -143,19 +143,19 @@ mod tests {
     fn test_expired_id_reaccepted() {
         let cache = InMemoryReplayCache::new();
         // Insert with an already-expired time
-        let past_expiry = Utc::now() - TimeDelta::seconds(10);
+        let past_expiry = Timestamp::now() - SignedDuration::from_secs(10);
         assert!(cache.check_and_insert("_assertion_1", past_expiry));
         assert!(cache.is_empty());
         // Same ID should be accepted again because the previous entry expired
-        let future_expiry = Utc::now() + TimeDelta::seconds(300);
+        let future_expiry = Timestamp::now() + SignedDuration::from_secs(300);
         assert!(cache.check_and_insert("_assertion_1", future_expiry));
     }
 
     #[test]
     fn test_cleanup_removes_expired() {
         let cache = InMemoryReplayCache::new();
-        let past_expiry = Utc::now() - TimeDelta::seconds(10);
-        let future_expiry = Utc::now() + TimeDelta::seconds(300);
+        let past_expiry = Timestamp::now() - SignedDuration::from_secs(10);
+        let future_expiry = Timestamp::now() + SignedDuration::from_secs(300);
         {
             let mut state = cache.state.lock().unwrap();
             state.entries.insert("_valid".to_string(), future_expiry);
@@ -171,8 +171,8 @@ mod tests {
     #[test]
     fn insertion_prunes_distinct_expired_ids() {
         let cache = InMemoryReplayCache::new();
-        let past_expiry = Utc::now() - TimeDelta::seconds(10);
-        let future_expiry = Utc::now() + TimeDelta::seconds(300);
+        let past_expiry = Timestamp::now() - SignedDuration::from_secs(10);
+        let future_expiry = Timestamp::now() + SignedDuration::from_secs(300);
         {
             let mut state = cache.state.lock().unwrap();
             state.entries.insert("_expired_1".to_string(), past_expiry);
@@ -188,8 +188,8 @@ mod tests {
     #[test]
     fn already_due_insertions_do_not_schedule_repeated_cleanup() {
         let cache = InMemoryReplayCache::new();
-        let past_expiry = Utc::now() - TimeDelta::seconds(10);
-        let future_expiry = Utc::now() + TimeDelta::seconds(300);
+        let past_expiry = Timestamp::now() - SignedDuration::from_secs(10);
+        let future_expiry = Timestamp::now() + SignedDuration::from_secs(300);
         assert!(cache.check_and_insert("_valid", future_expiry));
 
         for index in 0..10 {

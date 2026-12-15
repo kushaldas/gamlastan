@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::additional::{AdditionalMetadataLocation, AdditionalMetadataLocationRef};
 use super::affiliation::{AffiliationDescriptor, AffiliationDescriptorRef};
@@ -112,7 +112,7 @@ pub struct EntityDescriptorRef<'a> {
     /// Optional ID attribute.
     pub id: Option<&'a str>,
     /// Optional valid-until datetime.
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
     /// Optional cache duration (ISO 8601 duration string).
     pub cache_duration: Option<&'a str>,
     /// Whether this descriptor has a signature.
@@ -159,7 +159,7 @@ pub struct EntityDescriptor {
     /// Optional ID attribute.
     pub id: Option<String>,
     /// Optional valid-until datetime.
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
     /// Optional cache duration (ISO 8601 duration string).
     pub cache_duration: Option<String>,
     /// Whether this descriptor has a signature.
@@ -383,7 +383,7 @@ pub struct EntitiesDescriptorRef<'a> {
     /// Optional ID attribute.
     pub id: Option<&'a str>,
     /// Optional valid-until datetime (E76: smaller of parent/child takes precedence).
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
     /// Optional cache duration (E76: smaller of parent/child takes precedence).
     pub cache_duration: Option<&'a str>,
     /// Optional name.
@@ -417,7 +417,7 @@ pub struct EntitiesDescriptor {
     /// Optional ID attribute.
     pub id: Option<String>,
     /// Optional valid-until datetime (E76: smaller of parent/child takes precedence).
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
     /// Optional cache duration (E76: smaller of parent/child takes precedence).
     pub cache_duration: Option<String>,
     /// Optional name.

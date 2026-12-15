@@ -16,7 +16,7 @@
 // the assertion before calling [`process_response`]; [`decrypt_response`] is a
 // helper for the latter.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::name_id::NameIdOrEncryptedId;
 use crate::core::assertion::types::{Assertion, AssertionRef};
@@ -73,7 +73,7 @@ pub struct SwedenConnectResponseParams<'a> {
     /// The client address, for the optional Address check.
     pub client_address: Option<&'a str>,
     /// The current time (injectable for testing).
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
 }
 
 /// A successful Sweden Connect authentication result.
@@ -640,7 +640,7 @@ mod tests {
     use crate::core::protocol::response::ResponseBase;
     use crate::core::protocol::status::Status;
     use crate::security::replay::InMemoryReplayCache;
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
 
     const IDP: &str = "https://idp.example.se";
     const SP: &str = "https://sp.example.se";
@@ -652,7 +652,7 @@ mod tests {
         SwedenConnectConfig::service_provider(SP, vec![constants::LOA3.into()])
     }
 
-    fn make_response(now: DateTime<Utc>, loa: &str, with_attr_stmt: bool) -> Response {
+    fn make_response(now: Timestamp, loa: &str, with_attr_stmt: bool) -> Response {
         let assertion = Assertion {
             id: SamlId::generate().as_str().to_string(),
             version: SamlVersion::V2_0,
@@ -672,7 +672,7 @@ mod tests {
                     name_id: None,
                     subject_confirmation_data: Some(SubjectConfirmationData {
                         not_before: None,
-                        not_on_or_after: Some(now + TimeDelta::minutes(5)),
+                        not_on_or_after: Some(now + SignedDuration::from_mins(5)),
                         recipient: Some(ACS.to_string()),
                         in_response_to: Some(REQ_ID.to_string()),
                         address: None,
@@ -681,8 +681,8 @@ mod tests {
                 }],
             }),
             conditions: Some(Conditions {
-                not_before: Some(now - TimeDelta::seconds(5)),
-                not_on_or_after: Some(now + TimeDelta::minutes(5)),
+                not_before: Some(now - SignedDuration::from_secs(5)),
+                not_on_or_after: Some(now + SignedDuration::from_mins(5)),
                 audience_restrictions: vec![AudienceRestriction {
                     audiences: vec![SP.to_string()],
                 }],
@@ -693,7 +693,7 @@ mod tests {
             authn_statements: vec![AuthnStatement {
                 authn_instant: now,
                 session_index: Some("_sess_1".to_string()),
-                session_not_on_or_after: Some(now + TimeDelta::hours(1)),
+                session_not_on_or_after: Some(now + SignedDuration::from_hours(1)),
                 subject_locality: None,
                 authn_context: AuthnContext {
                     authn_context_class_ref: Some(loa.to_string()),
@@ -734,7 +734,7 @@ mod tests {
     }
 
     fn params<'a>(
-        now: DateTime<Utc>,
+        now: Timestamp,
         replay_cache: &'a dyn ReplayCache,
     ) -> SwedenConnectResponseParams<'a> {
         SwedenConnectResponseParams {
@@ -757,7 +757,7 @@ mod tests {
 
     #[test]
     fn test_happy_path() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let resp = make_response(now, constants::LOA3, true);
         let result = process_response(&cfg(), &resp, &params(now, &cache)).unwrap();
@@ -768,7 +768,7 @@ mod tests {
 
     #[test]
     fn test_rejects_unsolicited() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let resp = make_response(now, constants::LOA3, true);
         let mut p = params(now, &cache);
@@ -782,7 +782,7 @@ mod tests {
     #[test]
     fn test_rejects_response_issuer_mismatch() {
         // INFO-1: the response-level Issuer must identify the expected IdP.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let mut resp = make_response(now, constants::LOA3, true);
         resp.base.issuer = Some(Issuer::entity("https://evil.example.se"));
@@ -796,7 +796,7 @@ mod tests {
     fn test_rejects_dangling_in_response_to() {
         // INFO-2: an unsolicited response (no expected request) that nonetheless
         // carries an InResponseTo is rejected.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let resp = make_response(now, constants::LOA3, true); // base.in_response_to = Some(REQ_ID)
         let mut c = cfg();
@@ -811,7 +811,7 @@ mod tests {
 
     #[test]
     fn test_requires_signed_response() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let resp = make_response(now, constants::LOA3, true);
         let mut p = params(now, &cache);
@@ -826,7 +826,7 @@ mod tests {
     fn test_verify_and_process_unsigned_response_is_not_signed() {
         use crate::crypto::{KeysManager, SamlDecryptor, SamlVerifier};
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let xml = format!(
             r#"<saml2p:Response xmlns:saml2p="{p}" xmlns:saml2="{a}" ID="{resp}" Version="2.0" IssueInstant="2024-01-01T00:00:00Z">
@@ -852,7 +852,7 @@ mod tests {
 
     #[test]
     fn test_want_assertions_signed_rejects_response_only_signature() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let mut c = cfg();
         c.want_assertions_signed = true;
@@ -868,7 +868,7 @@ mod tests {
 
     #[test]
     fn test_want_assertions_signed_accepts_direct_assertion_signature() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let mut c = cfg();
         c.want_assertions_signed = true;
@@ -888,7 +888,7 @@ mod tests {
         // Finding #3 regression: a valid signature over some *other* object in
         // the same document (verified_signed_ids does not contain the consumed
         // Response ID) must NOT be treated as protecting the consumed Response.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let resp = make_response(now, constants::LOA3, true);
         let mut p = params(now, &cache);
@@ -905,7 +905,7 @@ mod tests {
         // Finding #3 regression: response_signature_verified=true but an empty
         // verified-ID set (the verifier produced no usable references) must fail
         // closed rather than fabricate trust in the Response ID.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let resp = make_response(now, constants::LOA3, true);
         let mut p = params(now, &cache);
@@ -918,7 +918,7 @@ mod tests {
 
     #[test]
     fn test_requires_encryption() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let resp = make_response(now, constants::LOA3, true);
         let mut p = params(now, &cache);
@@ -931,7 +931,7 @@ mod tests {
 
     #[test]
     fn test_loa_mismatch() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let resp = make_response(now, constants::LOA2, true);
         assert!(matches!(
@@ -942,7 +942,7 @@ mod tests {
 
     #[test]
     fn test_requires_attribute_statement() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let resp = make_response(now, constants::LOA3, false);
         assert!(matches!(
@@ -955,7 +955,7 @@ mod tests {
     fn test_rejects_extra_assertion() {
         // Section 6.2 / H-1: a second assertion (e.g. an injected cleartext one)
         // must cause rejection, not be silently merged.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = InMemoryReplayCache::new();
         let mut resp = make_response(now, constants::LOA3, true);
         let extra = resp.assertions[0].clone();
@@ -992,7 +992,7 @@ mod tests {
 
     #[test]
     fn test_sign_message_digest_detected() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut resp = make_response(now, constants::LOA3, true);
         resp.assertions[0].attribute_statements[0]
             .attributes

@@ -83,3 +83,5 @@ See [gamlastan-actix](https://crates.io/crates/gamlastan-actix) for ready-to-use
 ## License
 
 BSD-2-Clause
+
+See [post-quantum signatures](../../docs/post-quantum.md) for the 0.12 enum additions, key-aware defaults, explicit verification policies, and migration.

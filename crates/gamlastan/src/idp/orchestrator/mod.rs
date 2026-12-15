@@ -112,7 +112,7 @@
 //!         class_ref: "urn:oasis:names:tc:SAML:2.0:ac:classes:Password".to_string(),
 //!         authn_authority: None,
 //!     },
-//!     authn_instant: chrono::Utc::now(),
+//!     authn_instant: jiff::Timestamp::now(),
 //!     session_index: "_sess_1".to_string(),
 //! };
 //! let disposition = check_request(&engine, &params, Some(&session));
@@ -152,7 +152,7 @@
 //!         base: RequestBase {
 //!             id: "_req1".to_string(),
 //!             version: SamlVersion::V2_0,
-//!             issue_instant: chrono::Utc::now(),
+//!             issue_instant: jiff::Timestamp::now(),
 //!             destination: Some("https://idp.example.org/sso".to_string()),
 //!             consent: None,
 //!             issuer: Some(Issuer::entity("https://sp.example.org/metadata")),
