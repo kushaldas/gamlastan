@@ -181,10 +181,48 @@ fn build_metadata_aggregate(entities: usize) -> String {
     xml
 }
 
+/// Return the byte offset immediately after the closing `>` of the XML start
+/// tag beginning at `tag_start`, ignoring literal `>` characters inside single-
+/// or double-quoted attribute values.
+///
+/// Why not `xml[tag_start..].find('>')`: XML 1.0 allows an unescaped `>` inside
+/// quoted attribute values (for example `Name="Research > Education"` on a
+/// federation `EntitiesDescriptor`), so a naive search splices `<ds:Signature>`
+/// into the middle of the attribute value and produces malformed XML.
+fn find_start_tag_end(xml: &str, tag_start: usize) -> Result<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = tag_start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => {
+                    // Reject self-closing root tags (`<root/>`) because an
+                    // enveloped signature cannot be spliced after `/>`.
+                    if i > tag_start && bytes[i - 1] == b'/' {
+                        return Err("cannot splice signature into self-closing root tag".into());
+                    }
+                    return Ok(i + 1);
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    Err("unterminated root tag".into())
+}
+
 /// Splice a root-level enveloped `<ds:Signature>` template as the first child
 /// of `<md:EntitiesDescriptor>` (per SAML Metadata schema order) and sign it.
 fn sign_aggregate(xml: &str, signer: &SamlSigner, cert_b64: &str) -> Result<String> {
-    let root_end = xml.find('>').ok_or("missing root start tag in aggregate")? + 1;
+    let root_end = find_start_tag_end(xml, 0)?;
     let template = signature_template(
         "_aggregate",
         cert_b64,
@@ -548,7 +586,7 @@ fn sign_file_root(xml: &str, signer: &SamlSigner, cert_b64: &str) -> Result<Stri
     let root = doc.document_element().ok_or("no root element")?;
     let root_id = doc.get_attribute(root, "ID").map(str::to_string);
     let root_start = doc.node_range(root).ok_or("no root range")?.start;
-    let tag_end = xml[root_start..].find('>').ok_or("unterminated root tag")? + root_start + 1;
+    let tag_end = find_start_tag_end(xml, root_start)?;
     let template = match root_id {
         Some(ref id) => signature_template(
             id,
@@ -569,9 +607,44 @@ fn sign_file_root(xml: &str, signer: &SamlSigner, cert_b64: &str) -> Result<Stri
     Ok(signer.sign_enveloped(&with_sig)?)
 }
 
+/// Verify that [`sign_file_root`] and [`find_start_tag_end`] skip literal `>`
+/// characters inside both double- and single-quoted root attributes rather than
+/// splicing `<ds:Signature>` inside the attribute value.
+fn test_sign_file_root_quoted_gt_in_attribute() -> Result<()> {
+    let s = signer()?;
+    let v = verifier()?;
+    let cert_b64 = cert_body();
+
+    // Double-quoted attribute containing a legal literal `>`.
+    let double_quoted = r#"<?xml version="1.0" encoding="UTF-8"?><md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" ID="_gt_dbl" Name="Research > Education"><md:EntityDescriptor entityID="https://sp.example.test/1"/></md:EntitiesDescriptor>"#;
+    let signed_dbl = sign_file_root(double_quoted, &s, &cert_b64)?;
+    let doc_dbl = parse_secure_metadata(&signed_dbl)?;
+    let root_dbl = doc_dbl.document_element().ok_or("missing root")?;
+    assert_eq!(
+        doc_dbl.get_attribute(root_dbl, "Name"),
+        Some("Research > Education")
+    );
+    assert!(v.verify_enveloped(&signed_dbl)?.is_valid());
+
+    // Single-quoted attribute containing a legal literal `>` (and no ID attr,
+    // exercising the empty-URI root-signing branch too).
+    let single_quoted = r#"<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" Name='A > B'><md:EntityDescriptor entityID="https://sp.example.test/2"/></md:EntitiesDescriptor>"#;
+    let signed_sgl = sign_file_root(single_quoted, &s, &cert_b64)?;
+    let doc_sgl = parse_secure_metadata(&signed_sgl)?;
+    let root_sgl = doc_sgl.document_element().ok_or("missing root")?;
+    assert_eq!(doc_sgl.get_attribute(root_sgl, "Name"), Some("A > B"));
+    assert!(v.verify_enveloped(&signed_sgl)?.is_valid());
+
+    // Self-closing root tags cannot receive an enveloped child signature.
+    assert!(find_start_tag_end("<root a=\"x>y\"/>", 0).is_err());
+
+    Ok(())
+}
+
 /// Execute every built-in workload for 1 iteration to verify correctness and
 /// keep the benchmark harness continuously exercised by `cargo test --benches`.
 fn self_test() -> Result<()> {
+    test_sign_file_root_quoted_gt_in_attribute()?;
     for phase in [
         "serialize-small",
         "serialize-large",
