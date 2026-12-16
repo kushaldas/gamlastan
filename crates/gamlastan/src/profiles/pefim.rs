@@ -96,8 +96,8 @@ pub fn first_encryption_cert_der(extensions_xml: &str) -> Result<Option<Vec<u8>>
 
 fn collect_sp_cert_enc(doc: &uppsala::Document<'_>, node: uppsala::NodeId, out: &mut Vec<String>) {
     for child in doc.children_iter(node) {
-        if let Some(elem) = doc.element(child) {
-            if elem.matches_name_ns(PEFIM_NS, "SPCertEnc") {
+        if let Some((ns, _, local)) = doc.element_qname_parts(child) {
+            if ns == Some(PEFIM_NS) && local == "SPCertEnc" {
                 collect_certificates(doc, child, out);
             } else {
                 collect_sp_cert_enc(doc, child, out);
@@ -108,8 +108,8 @@ fn collect_sp_cert_enc(doc: &uppsala::Document<'_>, node: uppsala::NodeId, out: 
 
 fn collect_certificates(doc: &uppsala::Document<'_>, node: uppsala::NodeId, out: &mut Vec<String>) {
     for child in doc.children_iter(node) {
-        if let Some(elem) = doc.element(child) {
-            if elem.matches_name_ns(DSIG_NS, "X509Certificate") {
+        if let Some((ns, _, local)) = doc.element_qname_parts(child) {
+            if ns == Some(DSIG_NS) && local == "X509Certificate" {
                 let text = doc.text_content_deep(child);
                 let normalized: String = text.chars().filter(|c| !c.is_whitespace()).collect();
                 if !normalized.is_empty() {

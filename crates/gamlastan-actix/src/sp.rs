@@ -310,9 +310,10 @@ async fn sp_acs(
     let response: SamlResponse = response_ref.to_owned();
 
     // Signature trust is established before profile validation or claim
-    // extraction. The validator receives only the IDs that were actually
-    // covered by a verified XML-DSig reference.
-    let verified_signed_ids = verify_acs_response_signatures(xml_str, &response, &config)?;
+    // extraction. Reusing the already-parsed `doc` avoids parsing the SAML
+    // Response a second time on every ACS POST. The validator receives only
+    // the IDs that were actually covered by a verified XML-DSig reference.
+    let verified_signed_ids = verify_acs_response_signatures_in_document(&doc, &response, &config)?;
     let verified_signed_id_refs: Vec<&str> =
         verified_signed_ids.iter().map(String::as_str).collect();
 
@@ -433,8 +434,29 @@ fn escape_html_text(value: &str) -> String {
 /// and never treats inline `KeyInfo` as trust. The returned IDs are later matched
 /// to the parsed `Response`/`Assertion` objects, which prevents accepting claims
 /// from an XML object that merely contains signature markup.
+#[cfg(test)]
 fn verify_acs_response_signatures(
     xml: &str,
+    response: &SamlResponse,
+    config: &SpConfig,
+) -> Result<Vec<String>, SamlActixError> {
+    let doc = gamlastan::xml::parse_secure(xml).map_err(|e: uppsala::XmlError| {
+        SamlActixError::Profile(gamlastan::profiles::ProfileError::AssertionValidation(
+            format!("signature verification failed: {e}"),
+        ))
+    })?;
+    verify_acs_response_signatures_in_document(&doc, response, config)
+}
+
+/// Verify the XML signatures carried by an already-parsed ACS response
+/// [`uppsala::Document`] and return the verified signed IDs.
+///
+/// Why this takes `&Document`: `sp_acs` has already parsed the inbound SAML
+/// Response with `parse_secure` to deserialize it; reusing `doc` eliminates a
+/// redundant full XML parse on every ACS request while running the exact same
+/// E91, algorithm-policy, transform-policy, and XSW guards.
+fn verify_acs_response_signatures_in_document(
+    doc: &uppsala::Document<'_>,
     response: &SamlResponse,
     config: &SpConfig,
 ) -> Result<Vec<String>, SamlActixError> {
@@ -476,16 +498,16 @@ fn verify_acs_response_signatures(
     // response without a trusted verification key is not authentic.
     let verifier = trusted_idp_verifier(config)?;
 
-    // Step 4: Verify the exact XML string received by the ACS endpoint, before
-    // any authentication result is constructed. The verifier is configured to
+    // Step 4: Verify the already-parsed ACS document before any authentication
+    // result is constructed. The verifier is configured to
     // use trusted metadata keys only, so attacker-controlled inline KeyInfo does
     // not become a trust anchor.
     //
-    // `verify_all_enveloped` validates every signature value and every digest
-    // reference. This matters for SAML responses that are signed both at the
-    // Response and Assertion level: the Response signature normally appears
+    // `verify_all_enveloped_document` validates every signature value and every
+    // digest reference. This matters for SAML responses that are signed both at
+    // the Response and Assertion level: the Response signature normally appears
     // first, but direct assertion-signature policy must see the Assertion ID.
-    let verify_results = verifier.verify_all_enveloped(xml).map_err(|e| {
+    let verify_results = verifier.verify_all_enveloped_document(doc).map_err(|e| {
         SamlActixError::Profile(gamlastan::profiles::ProfileError::AssertionValidation(
             format!("signature verification failed: {e}"),
         ))
@@ -585,6 +607,9 @@ fn trusted_idp_verifier(config: &SpConfig) -> Result<SamlVerifier, SamlActixErro
 /// This helper accepts either form but verifies every signature representation
 /// that is present. A valid Redirect signature therefore cannot mask an invalid
 /// XML signature on the same message.
+/// Verify the Redirect and/or enveloped XML signature of an SLO message from
+/// raw XML (used by unit tests that construct synthetic redirect-only stubs).
+#[cfg(test)]
 fn verify_slo_message_signature(
     msg: &SamlMessage,
     xml: &str,
@@ -592,6 +617,50 @@ fn verify_slo_message_signature(
     has_xml_signature: bool,
     config: &SpConfig,
 ) -> Result<(), SamlActixError> {
+    let Some(verifier) = verify_slo_presence_and_redirect(msg, has_xml_signature, config)? else {
+        return Ok(());
+    };
+    let verify_result = verifier.verify_enveloped(xml).map_err(|e| {
+        SamlActixError::Profile(gamlastan::profiles::ProfileError::AssertionValidation(
+            format!("SLO XML signature verification failed: {e}"),
+        ))
+    })?;
+    verify_slo_xml_binding(verify_result, message_id)
+}
+
+/// Verify the Redirect and/or enveloped XML signature of an already-parsed SLO
+/// message without reparsing the XML document.
+///
+/// Why this takes `&Document`: `sp_slo` has already parsed the incoming
+/// LogoutRequest/LogoutResponse with `parse_secure`; reusing `doc` eliminates
+/// a redundant XML parse on every signed SLO POST while running identical
+/// E91, algorithm-policy, transform-policy, and reference-binding checks.
+fn verify_slo_message_signature_in_document(
+    msg: &SamlMessage,
+    doc: &uppsala::Document<'_>,
+    message_id: &str,
+    has_xml_signature: bool,
+    config: &SpConfig,
+) -> Result<(), SamlActixError> {
+    let Some(verifier) = verify_slo_presence_and_redirect(msg, has_xml_signature, config)? else {
+        return Ok(());
+    };
+    let verify_result = verifier.verify_enveloped_document(doc).map_err(|e| {
+        SamlActixError::Profile(gamlastan::profiles::ProfileError::AssertionValidation(
+            format!("SLO XML signature verification failed: {e}"),
+        ))
+    })?;
+    verify_slo_xml_binding(verify_result, message_id)
+}
+
+/// Enforce that an SLO message carries at least one signature, verify any
+/// detached HTTP-Redirect signature, and return the prepared [`SamlVerifier`]
+/// if an enveloped XML signature also needs verification.
+fn verify_slo_presence_and_redirect(
+    msg: &SamlMessage,
+    has_xml_signature: bool,
+    config: &SpConfig,
+) -> Result<Option<SamlVerifier>, SamlActixError> {
     if msg.redirect_signature.is_none() && !has_xml_signature {
         return Err(SamlActixError::Profile(
             gamlastan::profiles::ProfileError::AssertionValidation(
@@ -619,17 +688,17 @@ fn verify_slo_message_signature(
     }
 
     if !has_xml_signature {
-        return Ok(());
+        return Ok(None);
     }
+    Ok(Some(verifier))
+}
 
-    // For XML signatures, require the verified same-document reference to name
-    // the LogoutRequest/LogoutResponse ID parsed above. That keeps signature
-    // verification bound to the object used for logout decisions.
-    let verify_result = verifier.verify_enveloped(xml).map_err(|e| {
-        SamlActixError::Profile(gamlastan::profiles::ProfileError::AssertionValidation(
-            format!("SLO XML signature verification failed: {e}"),
-        ))
-    })?;
+/// Confirm that a verified enveloped XML signature covers `message_id` via a
+/// same-document `#message_id` reference or empty whole-document URI.
+fn verify_slo_xml_binding(
+    verify_result: VerifyResult,
+    message_id: &str,
+) -> Result<(), SamlActixError> {
     match verify_result {
         VerifyResult::Valid { references, .. } => {
             if references
@@ -853,11 +922,11 @@ async fn sp_slo(
     let root = doc
         .document_element()
         .ok_or_else(|| SamlActixError::Internal("empty XML document".into()))?;
-    let root_elem = doc
-        .element(root)
+    let (_, _, root_local) = doc
+        .element_qname_parts(root)
         .ok_or_else(|| SamlActixError::Internal("invalid root element".into()))?;
 
-    match root_elem.name.local_name.as_ref() {
+    match root_local {
         "LogoutRequest" => {
             // Validate the incoming LogoutRequest
             let req_ref = gamlastan::xml::deserialize::parse_saml::<
@@ -866,9 +935,9 @@ async fn sp_slo(
             let logout_req = req_ref.to_owned();
 
             let now = Timestamp::now();
-            verify_slo_message_signature(
+            verify_slo_message_signature_in_document(
                 &msg,
-                xml_str,
+                &doc,
                 &logout_req.id,
                 logout_req.has_signature,
                 &config,
@@ -940,9 +1009,9 @@ async fn sp_slo(
                 gamlastan::core::protocol::logout::LogoutResponseRef<'_>,
             >(&doc)?;
             let logout_resp = resp_ref.to_owned();
-            verify_slo_message_signature(
+            verify_slo_message_signature_in_document(
                 &msg,
-                xml_str,
+                &doc,
                 &logout_resp.id,
                 logout_resp.has_signature,
                 &config,

@@ -112,10 +112,7 @@ fn validate_algorithms_recursive<'a>(
 ) -> Result<(), SwedenConnectError> {
     let mut next_ctx = ctx;
 
-    if let Some(elem) = doc.element(node) {
-        let ns = elem.name.namespace_uri.as_deref();
-        let local = elem.name.local_name.as_ref();
-
+    if let Some((ns, _, local)) = doc.element_qname_parts(node) {
         if matches!(ns, Some(NS_XMLENC) | Some(NS_XMLENC11)) {
             match local {
                 "EncryptedKey" => next_ctx.in_encrypted_key = true,
@@ -182,7 +179,7 @@ fn validate_algorithms_recursive<'a>(
     }
 
     for child in doc.children_iter(node) {
-        if doc.element(child).is_some() {
+        if doc.node_kind_tag_of(child) == Some(uppsala::NodeKindTag::Element) {
             validate_algorithms_recursive(doc, child, next_ctx)?;
         }
     }

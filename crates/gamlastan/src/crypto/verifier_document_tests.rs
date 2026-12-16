@@ -84,8 +84,8 @@ fn legacy(
     }
     let ctx = verifier.dsig_context();
     Ok(match selection {
-        SignatureSelection::First => vec![bergshamra_dsig::verify::verify(&ctx, xml)?],
-        SignatureSelection::All => bergshamra_dsig::verify::verify_all(&ctx, xml)?,
+        SignatureSelection::First => vec![bergshamra_dsig::verify::verify(ctx, xml)?],
+        SignatureSelection::All => bergshamra_dsig::verify::verify_all(ctx, xml)?,
     })
 }
 

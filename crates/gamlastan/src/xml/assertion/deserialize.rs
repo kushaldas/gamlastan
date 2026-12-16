@@ -3,7 +3,7 @@
 // Each impl deserializes from an uppsala Document node into the zero-copy
 // borrowed SAML type, with all &str fields borrowing from the document buffer.
 
-use uppsala::{Document, NodeId};
+use uppsala::{Document, NodeId, NodeKindTag};
 
 use crate::core::assertion::attribute::{AttributeRef, AttributeStatementRef, AttributeValueRef};
 use crate::core::assertion::authn::{AuthnContextRef, AuthnStatementRef, SubjectLocalityRef};
@@ -75,8 +75,11 @@ impl<'a> SamlDeserialize<'a> for NameIdRef<'a> {
 
 impl<'a> SamlDeserialize<'a> for NameIdOrEncryptedIdRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
-        let elem = doc.element(node).ok_or(XmlError::NotAnElement)?;
-        let local = elem.name.local_name.as_ref();
+        // Use zero-materialization QName inspection so compact documents keep
+        // their lazy view cache empty.
+        let (_, _, local) = doc
+            .element_qname_parts(node)
+            .ok_or(XmlError::NotAnElement)?;
         match local {
             "NameID" => {
                 let name_id = NameIdRef::from_xml(doc, node)?;
@@ -122,14 +125,37 @@ impl<'a> SamlDeserialize<'a> for SubjectConfirmationDataRef<'a> {
 
         // KeyInfoConfirmationDataType (Holder-of-Key): one or more ds:KeyInfo
         // children, each possibly carrying X509Data/X509Certificate.
+        // Skip the child scan completely when SubjectConfirmationData is empty
+        // (the common bearer-confirmation case).
         let mut key_info_x509_certs = Vec::new();
-        for key_info in find_child_elements(doc, node, XMLDSIG_NS, "KeyInfo") {
-            for x509_data in find_child_elements(doc, key_info, XMLDSIG_NS, "X509Data") {
-                for cert in find_child_elements(doc, x509_data, XMLDSIG_NS, "X509Certificate") {
-                    let text = doc.text_content_deep(cert);
-                    let normalized: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-                    if !normalized.is_empty() {
-                        key_info_x509_certs.push(normalized);
+        if doc.first_content_child(node).is_some() {
+            for key_info in doc.children_iter(node) {
+                if doc.element_qname_parts(key_info) != Some((Some(XMLDSIG_NS), None, "KeyInfo"))
+                    && !doc
+                        .element_qname_parts(key_info)
+                        .is_some_and(|(ns, _, l)| ns == Some(XMLDSIG_NS) && l == "KeyInfo")
+                {
+                    continue;
+                }
+                for x509_data in doc.children_iter(key_info) {
+                    if !doc
+                        .element_qname_parts(x509_data)
+                        .is_some_and(|(ns, _, l)| ns == Some(XMLDSIG_NS) && l == "X509Data")
+                    {
+                        continue;
+                    }
+                    for cert in doc.children_iter(x509_data) {
+                        if !doc.element_qname_parts(cert).is_some_and(|(ns, _, l)| {
+                            ns == Some(XMLDSIG_NS) && l == "X509Certificate"
+                        }) {
+                            continue;
+                        }
+                        let text = doc.text_content_deep(cert);
+                        let normalized: String =
+                            text.chars().filter(|c| !c.is_whitespace()).collect();
+                        if !normalized.is_empty() {
+                            key_info_x509_certs.push(normalized);
+                        }
                     }
                 }
             }
@@ -153,20 +179,28 @@ impl<'a> SamlDeserialize<'a> for SubjectConfirmationRef<'a> {
         verify_element(doc, node, SAML_ASSERTION_NS, "SubjectConfirmation")?;
         let method = required_attribute(doc, node, "Method")?;
 
-        // Optional NameID or EncryptedID child
-        let name_id = find_child_element(doc, node, SAML_ASSERTION_NS, "NameID")
+        // Single pass over SubjectConfirmation children avoids scanning the
+        // sibling list three separate times.
+        let mut name_id_node = None;
+        let mut encrypted_id_node = None;
+        let mut scd_node = None;
+        for child in doc.children_iter(node) {
+            if let Some((Some(SAML_ASSERTION_NS), _, local)) = doc.element_qname_parts(child) {
+                match local {
+                    "NameID" if name_id_node.is_none() => name_id_node = Some(child),
+                    "EncryptedID" if encrypted_id_node.is_none() => encrypted_id_node = Some(child),
+                    "SubjectConfirmationData" if scd_node.is_none() => scd_node = Some(child),
+                    _ => {}
+                }
+            }
+        }
+        let name_id = name_id_node
+            .or(encrypted_id_node)
             .map(|n| NameIdOrEncryptedIdRef::from_xml(doc, n))
-            .or_else(|| {
-                find_child_element(doc, node, SAML_ASSERTION_NS, "EncryptedID")
-                    .map(|n| NameIdOrEncryptedIdRef::from_xml(doc, n))
-            })
             .transpose()?;
-
-        // Optional SubjectConfirmationData
-        let subject_confirmation_data =
-            find_child_element(doc, node, SAML_ASSERTION_NS, "SubjectConfirmationData")
-                .map(|n| SubjectConfirmationDataRef::from_xml(doc, n))
-                .transpose()?;
+        let subject_confirmation_data = scd_node
+            .map(|n| SubjectConfirmationDataRef::from_xml(doc, n))
+            .transpose()?;
 
         Ok(SubjectConfirmationRef {
             method,
@@ -182,21 +216,26 @@ impl<'a> SamlDeserialize<'a> for SubjectRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
         verify_element(doc, node, SAML_ASSERTION_NS, "Subject")?;
 
-        // Optional NameID or EncryptedID
-        let name_id = find_child_element(doc, node, SAML_ASSERTION_NS, "NameID")
-            .map(|n| NameIdOrEncryptedIdRef::from_xml(doc, n))
-            .or_else(|| {
-                find_child_element(doc, node, SAML_ASSERTION_NS, "EncryptedID")
-                    .map(|n| NameIdOrEncryptedIdRef::from_xml(doc, n))
-            })
-            .transpose()?;
-
-        // SubjectConfirmation elements
-        let sc_nodes = find_child_elements(doc, node, SAML_ASSERTION_NS, "SubjectConfirmation");
-        let mut subject_confirmations = Vec::with_capacity(sc_nodes.len());
-        for sc_node in sc_nodes {
-            subject_confirmations.push(SubjectConfirmationRef::from_xml(doc, sc_node)?);
+        // Single pass over Subject children (no throwaway Vec<NodeId>).
+        let mut name_id_node = None;
+        let mut encrypted_id_node = None;
+        let mut subject_confirmations = Vec::new();
+        for child in doc.children_iter(node) {
+            if let Some((Some(SAML_ASSERTION_NS), _, local)) = doc.element_qname_parts(child) {
+                match local {
+                    "NameID" if name_id_node.is_none() => name_id_node = Some(child),
+                    "EncryptedID" if encrypted_id_node.is_none() => encrypted_id_node = Some(child),
+                    "SubjectConfirmation" => {
+                        subject_confirmations.push(SubjectConfirmationRef::from_xml(doc, child)?);
+                    }
+                    _ => {}
+                }
+            }
         }
+        let name_id = name_id_node
+            .or(encrypted_id_node)
+            .map(|n| NameIdOrEncryptedIdRef::from_xml(doc, n))
+            .transpose()?;
 
         Ok(SubjectRef {
             name_id,
@@ -242,21 +281,27 @@ impl<'a> SamlDeserialize<'a> for ConditionsRef<'a> {
         let not_before = parse_optional_datetime_attr(doc, node, "NotBefore")?;
         let not_on_or_after = parse_optional_datetime_attr(doc, node, "NotOnOrAfter")?;
 
-        // AudienceRestriction elements
-        let ar_nodes = find_child_elements(doc, node, SAML_ASSERTION_NS, "AudienceRestriction");
-        let mut audience_restrictions = Vec::with_capacity(ar_nodes.len());
-        for ar_node in ar_nodes {
-            audience_restrictions.push(AudienceRestrictionRef::from_xml(doc, ar_node)?);
+        // Single pass over Conditions children (avoids 3 scans and throwaway Vec).
+        let mut audience_restrictions = Vec::new();
+        let mut one_time_use = false;
+        let mut proxy_restriction_node = None;
+        for child in doc.children_iter(node) {
+            if let Some((Some(SAML_ASSERTION_NS), _, local)) = doc.element_qname_parts(child) {
+                match local {
+                    "AudienceRestriction" => {
+                        audience_restrictions.push(AudienceRestrictionRef::from_xml(doc, child)?);
+                    }
+                    "OneTimeUse" => one_time_use = true,
+                    "ProxyRestriction" if proxy_restriction_node.is_none() => {
+                        proxy_restriction_node = Some(child);
+                    }
+                    _ => {}
+                }
+            }
         }
-
-        // OneTimeUse
-        let one_time_use = find_child_element(doc, node, SAML_ASSERTION_NS, "OneTimeUse").is_some();
-
-        // ProxyRestriction
-        let proxy_restriction =
-            find_child_element(doc, node, SAML_ASSERTION_NS, "ProxyRestriction")
-                .map(|n| ProxyRestrictionRef::from_xml(doc, n))
-                .transpose()?;
+        let proxy_restriction = proxy_restriction_node
+            .map(|n| ProxyRestrictionRef::from_xml(doc, n))
+            .transpose()?;
 
         Ok(ConditionsRef {
             not_before,
@@ -418,15 +463,16 @@ impl<'a> SamlDeserialize<'a> for AuthzDecisionStatementRef<'a> {
 
 impl<'a> SamlDeserialize<'a> for AttributeValueRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
-        // Check for xsi:nil="true"
-        if let Some(elem) = doc.element(node) {
-            if let Some(nil_val) = elem.get_attribute_ns(XSI_NS, "nil") {
+        // Guard attribute lookups with the O(1) zero-materialization
+        // `has_attributes` check: plain string AttributeValues carry no
+        // attributes at all, avoiding view-cache materialization and XSI scans.
+        if doc.has_attributes(node) {
+            if let Some(nil_val) = doc.get_attribute_ns(node, XSI_NS, "nil") {
                 if nil_val == "true" || nil_val == "1" {
                     return Ok(AttributeValueRef::Null);
                 }
             }
-            // Check xsi:type to determine the value type
-            if let Some(xsi_type) = elem.get_attribute_ns(XSI_NS, "type") {
+            if let Some(xsi_type) = doc.get_attribute_ns(node, XSI_NS, "type") {
                 // Handle common XSD types
                 if xsi_type.ends_with(":integer") || xsi_type == "integer" {
                     let text = doc.element_text(node).unwrap_or("");
@@ -457,27 +503,38 @@ impl<'a> SamlDeserialize<'a> for AttributeValueRef<'a> {
             }
         }
 
-        // Check if there are child elements (XML content)
-        let has_element_children = doc.children_iter(node).any(|c| doc.element(c).is_some());
-        if has_element_children {
-            // A single <saml:NameID> child is a NameID-valued attribute
-            // (eduPersonTargetedID, KeyInfoConfirmationData-style values).
-            if let Some(name_id_node) = find_child_element(doc, node, SAML_ASSERTION_NS, "NameID") {
-                let only_child = doc
-                    .children_iter(node)
-                    .filter(|c| doc.element(*c).is_some())
-                    .count()
-                    == 1;
-                if only_child {
-                    return Ok(AttributeValueRef::NameId(NameIdRef::from_xml(
-                        doc,
-                        name_id_node,
-                    )?));
+        // `first_content_child` checks the compact node's `FLAG_HAS_CONTENT_CHILD`
+        // bit in O(1), skipping child iteration completely for leaf text values.
+        if doc.first_content_child(node).is_some() {
+            let mut first_elem = None;
+            let mut elem_count = 0usize;
+            for child in doc.children_iter(node) {
+                if doc.node_kind_tag_of(child) == Some(NodeKindTag::Element) {
+                    if first_elem.is_none() {
+                        first_elem = Some(child);
+                    }
+                    elem_count += 1;
+                    if elem_count > 1 {
+                        break;
+                    }
                 }
             }
-            // Contains XML elements - store as raw XML bytes
-            let raw = doc.node_source(node).map(|s| s.as_bytes()).unwrap_or(b"");
-            return Ok(AttributeValueRef::Xml(raw));
+            if let Some(only_elem) = first_elem {
+                // A single <saml:NameID> child is a NameID-valued attribute
+                // (eduPersonTargetedID, KeyInfoConfirmationData-style values).
+                if elem_count == 1
+                    && doc
+                        .element_qname_parts(only_elem)
+                        .is_some_and(|(ns, _, l)| ns == Some(SAML_ASSERTION_NS) && l == "NameID")
+                {
+                    return Ok(AttributeValueRef::NameId(NameIdRef::from_xml(
+                        doc, only_elem,
+                    )?));
+                }
+                // Contains XML elements - store as raw XML bytes
+                let raw = doc.node_source(node).map(|s| s.as_bytes()).unwrap_or(b"");
+                return Ok(AttributeValueRef::Xml(raw));
+            }
         }
 
         // Default: treat as string
@@ -488,25 +545,72 @@ impl<'a> SamlDeserialize<'a> for AttributeValueRef<'a> {
 
 // ── Attribute ───────────────────────────────────────────────────────────────
 
+/// Internal zero-materialization Attribute deserializer sharing the parent's
+/// pre-resolved `SAML_ASSERTION_NS` interned namespace ID.
+///
+/// Using `for_each_attribute` reads `Name`, `NameFormat`, and `FriendlyName` in
+/// a single scan over the compact attribute slice instead of three separate
+/// linear lookups.
+#[inline]
+fn deserialize_attribute_ref<'a>(
+    doc: &'a Document<'a>,
+    node: NodeId,
+    saml_ns_id: Option<u16>,
+    compact: bool,
+) -> Result<AttributeRef<'a>, XmlError> {
+    let mut name: Option<&'a str> = None;
+    let mut name_format: Option<&'a str> = None;
+    let mut friendly_name: Option<&'a str> = None;
+    doc.for_each_attribute(node, |_, local, val| match local {
+        "Name" if name.is_none() => name = Some(val),
+        "NameFormat" if name_format.is_none() => name_format = Some(val),
+        "FriendlyName" if friendly_name.is_none() => friendly_name = Some(val),
+        _ => {}
+    });
+    let name = name.ok_or_else(|| XmlError::MissingAttribute {
+        element: "Attribute".to_string(),
+        attribute: "Name".to_string(),
+    })?;
+
+    // Most SAML attributes carry exactly one AttributeValue; pre-sizing to 1
+    // avoids over-allocating capacity 4 for every single-valued attribute.
+    let mut values = Vec::with_capacity(usize::from(doc.first_content_child(node).is_some()));
+    for child in doc.children_iter(node) {
+        let is_value = if compact {
+            let Some(ns_id) = saml_ns_id else {
+                break;
+            };
+            doc.element_ns_id_and_local(child)
+                .is_some_and(|(id, _, local)| id == ns_id && local == "AttributeValue")
+        } else {
+            doc.element_qname_parts(child)
+                .is_some_and(|(ns, _, local)| {
+                    ns == Some(SAML_ASSERTION_NS) && local == "AttributeValue"
+                })
+        };
+        if is_value {
+            values.push(AttributeValueRef::from_xml(doc, child)?);
+        }
+    }
+
+    Ok(AttributeRef {
+        name,
+        name_format,
+        friendly_name,
+        values,
+    })
+}
+
 impl<'a> SamlDeserialize<'a> for AttributeRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
         verify_element(doc, node, SAML_ASSERTION_NS, "Attribute")?;
-        let name = required_attribute(doc, node, "Name")?;
-        let name_format = optional_attribute(doc, node, "NameFormat");
-        let friendly_name = optional_attribute(doc, node, "FriendlyName");
-
-        let value_nodes = find_child_elements(doc, node, SAML_ASSERTION_NS, "AttributeValue");
-        let mut values = Vec::with_capacity(value_nodes.len());
-        for val_node in value_nodes {
-            values.push(AttributeValueRef::from_xml(doc, val_node)?);
-        }
-
-        Ok(AttributeRef {
-            name,
-            name_format,
-            friendly_name,
-            values,
-        })
+        let compact = doc.is_compact();
+        let saml_ns_id = if compact {
+            doc.resolve_namespace_id(SAML_ASSERTION_NS)
+        } else {
+            None
+        };
+        deserialize_attribute_ref(doc, node, saml_ns_id, compact)
     }
 }
 
@@ -515,10 +619,31 @@ impl<'a> SamlDeserialize<'a> for AttributeRef<'a> {
 impl<'a> SamlDeserialize<'a> for AttributeStatementRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
         verify_element(doc, node, SAML_ASSERTION_NS, "AttributeStatement")?;
-        let attr_nodes = find_child_elements(doc, node, SAML_ASSERTION_NS, "Attribute");
-        let mut attributes = Vec::with_capacity(attr_nodes.len());
-        for attr_node in attr_nodes {
-            attributes.push(AttributeRef::from_xml(doc, attr_node)?);
+        let compact = doc.is_compact();
+        let saml_ns_id = if compact {
+            doc.resolve_namespace_id(SAML_ASSERTION_NS)
+        } else {
+            None
+        };
+        // Pre-size the attribute vector once from the content child count so
+        // 256-attribute assertions do not reallocate 7 times.
+        let mut attributes = Vec::with_capacity(doc.content_child_count(node));
+        for child in doc.children_iter(node) {
+            let is_attr = if compact {
+                let Some(ns_id) = saml_ns_id else {
+                    break;
+                };
+                doc.element_ns_id_and_local(child)
+                    .is_some_and(|(id, _, local)| id == ns_id && local == "Attribute")
+            } else {
+                doc.element_qname_parts(child)
+                    .is_some_and(|(ns, _, local)| {
+                        ns == Some(SAML_ASSERTION_NS) && local == "Attribute"
+                    })
+            };
+            if is_attr {
+                attributes.push(deserialize_attribute_ref(doc, child, saml_ns_id, compact)?);
+            }
         }
         Ok(AttributeStatementRef { attributes })
     }
@@ -540,56 +665,59 @@ impl<'a> SamlDeserialize<'a> for AssertionRef<'a> {
         })?;
         let issue_instant = parse_datetime_attr(doc, node, "IssueInstant")?;
 
-        // Issuer (required)
-        let issuer_node =
-            find_child_element(doc, node, SAML_ASSERTION_NS, "Issuer").ok_or_else(|| {
-                XmlError::MissingElement {
-                    parent: "Assertion".to_string(),
-                    element: "Issuer".to_string(),
+        // Single pass over Assertion children: replaces 8 separate child scans
+        // and 3 intermediate Vec<NodeId> allocations while preserving exact
+        // validation order (required Issuer checked before child deserialization).
+        let mut issuer_node = None;
+        let mut has_signature = false;
+        let mut subject_node = None;
+        let mut conditions_node = None;
+        let mut advice_node = None;
+        let mut authn_statements = Vec::new();
+        let mut authz_decision_statements = Vec::new();
+        let mut attribute_statements = Vec::new();
+
+        for child in doc.children_iter(node) {
+            let Some((ns, _, local)) = doc.element_qname_parts(child) else {
+                continue;
+            };
+            if ns == Some(SAML_ASSERTION_NS) {
+                match local {
+                    "Issuer" if issuer_node.is_none() => issuer_node = Some(child),
+                    "Subject" if subject_node.is_none() => subject_node = Some(child),
+                    "Conditions" if conditions_node.is_none() => conditions_node = Some(child),
+                    "Advice" if advice_node.is_none() => advice_node = Some(child),
+                    "AuthnStatement" => {
+                        authn_statements.push(AuthnStatementRef::from_xml(doc, child)?);
+                    }
+                    "AuthzDecisionStatement" => {
+                        authz_decision_statements
+                            .push(AuthzDecisionStatementRef::from_xml(doc, child)?);
+                    }
+                    "AttributeStatement" => {
+                        attribute_statements.push(AttributeStatementRef::from_xml(doc, child)?);
+                    }
+                    _ => {}
                 }
-            })?;
+            } else if ns == Some(XMLDSIG_NS) && local == "Signature" {
+                has_signature = true;
+            }
+        }
+
+        let issuer_node = issuer_node.ok_or_else(|| XmlError::MissingElement {
+            parent: "Assertion".to_string(),
+            element: "Issuer".to_string(),
+        })?;
         let issuer = IssuerRef::from_xml(doc, issuer_node)?;
-
-        // Signature presence check
-        let has_signature = find_child_element(doc, node, XMLDSIG_NS, "Signature").is_some();
-
-        // Subject (optional)
-        let subject = find_child_element(doc, node, SAML_ASSERTION_NS, "Subject")
+        let subject = subject_node
             .map(|n| SubjectRef::from_xml(doc, n))
             .transpose()?;
-
-        // Conditions (optional)
-        let conditions = find_child_element(doc, node, SAML_ASSERTION_NS, "Conditions")
+        let conditions = conditions_node
             .map(|n| ConditionsRef::from_xml(doc, n))
             .transpose()?;
-
-        // Advice (optional)
-        let advice = find_child_element(doc, node, SAML_ASSERTION_NS, "Advice")
+        let advice = advice_node
             .map(|n| AdviceRef::from_xml(doc, n))
             .transpose()?;
-
-        // AuthnStatement elements
-        let authn_nodes = find_child_elements(doc, node, SAML_ASSERTION_NS, "AuthnStatement");
-        let mut authn_statements = Vec::with_capacity(authn_nodes.len());
-        for authn_node in authn_nodes {
-            authn_statements.push(AuthnStatementRef::from_xml(doc, authn_node)?);
-        }
-
-        // AuthzDecisionStatement elements
-        let authz_nodes =
-            find_child_elements(doc, node, SAML_ASSERTION_NS, "AuthzDecisionStatement");
-        let mut authz_decision_statements = Vec::with_capacity(authz_nodes.len());
-        for authz_node in authz_nodes {
-            authz_decision_statements.push(AuthzDecisionStatementRef::from_xml(doc, authz_node)?);
-        }
-
-        // AttributeStatement elements
-        let attr_stmt_nodes =
-            find_child_elements(doc, node, SAML_ASSERTION_NS, "AttributeStatement");
-        let mut attribute_statements = Vec::with_capacity(attr_stmt_nodes.len());
-        for attr_stmt_node in attr_stmt_nodes {
-            attribute_statements.push(AttributeStatementRef::from_xml(doc, attr_stmt_node)?);
-        }
 
         Ok(AssertionRef {
             id,

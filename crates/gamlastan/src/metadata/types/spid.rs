@@ -326,9 +326,7 @@ fn visit_elements<'a>(
     f: &mut impl FnMut(&str, Option<&str>, Option<String>),
 ) {
     for child in doc.children_iter(node) {
-        if let Some(elem) = doc.element(child) {
-            let local: &str = &elem.name.local_name;
-            let ns: Option<&str> = elem.name.namespace_uri.as_deref();
+        if let Some((ns, _, local)) = doc.element_qname_parts(child) {
             // Concatenate the full text content. A shallow first-text-node read
             // would be truncatable by a comment/CDATA splitting the text (the
             // CVE-2017-11427 class); the deep gather always matches the value the

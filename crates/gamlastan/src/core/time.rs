@@ -9,6 +9,9 @@ use std::fmt;
 /// SAML timestamps use the xs:dateTime format, which is a subset of ISO 8601.
 /// Examples: "2024-01-15T10:30:00Z", "2024-01-15T10:30:00.123Z"
 pub fn parse_saml_datetime(s: &str) -> Result<Timestamp, CoreError> {
+    if let Some(ts) = crate::xml::helpers::parse_utc_datetime_fast(s) {
+        return Ok(ts);
+    }
     if !s.contains('[') && !s.contains(']') {
         // Try RFC 3339 first (which is what most SAML implementations produce)
         if let Ok(ts) = s.parse::<Timestamp>() {
@@ -32,7 +35,7 @@ pub fn parse_saml_datetime(s: &str) -> Result<Timestamp, CoreError> {
 ///
 /// Produces format like "2024-01-15T10:30:00Z" (no fractional seconds).
 pub fn format_saml_datetime(dt: &Timestamp) -> String {
-    dt.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+    crate::xml::helpers::format_datetime(dt)
 }
 
 /// A SAML DateTime value that preserves the original string representation.

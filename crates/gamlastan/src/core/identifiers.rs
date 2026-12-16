@@ -89,10 +89,16 @@ impl SamlId {
     /// Generate a new random SAML ID.
     /// Format: `_` followed by 32 random hex characters.
     pub fn generate() -> Self {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut bytes = [0u8; 16];
         rand::fill(&mut bytes);
-        let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-        SamlId(format!("_{}", hex))
+        let mut out = [0u8; 33];
+        out[0] = b'_';
+        for (i, &b) in bytes.iter().enumerate() {
+            out[1 + i * 2] = HEX[(b >> 4) as usize];
+            out[2 + i * 2] = HEX[(b & 0x0f) as usize];
+        }
+        SamlId(std::str::from_utf8(&out).expect("ASCII hex").to_string())
     }
 
     /// Create a SamlId from an existing string value.
@@ -182,15 +188,21 @@ impl SamlVersion {
     pub const V2_0: SamlVersion = SamlVersion { major: 2, minor: 0 };
 
     /// Parse a version string like "2.0".
+    #[inline]
     pub fn parse(s: &str) -> Result<Self, CoreError> {
-        let parts: Vec<&str> = s.split('.').collect();
-        if parts.len() != 2 {
+        if s == "2.0" {
+            return Ok(Self::V2_0);
+        }
+        let (maj, min) = s
+            .split_once('.')
+            .ok_or_else(|| CoreError::InvalidVersion(s.to_string()))?;
+        if min.contains('.') {
             return Err(CoreError::InvalidVersion(s.to_string()));
         }
-        let major = parts[0]
+        let major = maj
             .parse::<u8>()
             .map_err(|_| CoreError::InvalidVersion(s.to_string()))?;
-        let minor = parts[1]
+        let minor = min
             .parse::<u8>()
             .map_err(|_| CoreError::InvalidVersion(s.to_string()))?;
         Ok(SamlVersion { major, minor })

@@ -977,3 +977,141 @@ async fn static_from_real_edugain_file_loads() {
     let entity = client.get("").await.unwrap();
     assert_eq!(entity.entity_id, entity_id);
 }
+
+/// Verify that dynamic-mode [`MdqClient::get_shared`] returns the exact same
+/// `Arc<CachedMetadata>` snapshot on warm cache hits (proving O(1) zero-clone
+/// reads) and still refreshes into a new `Arc` once `cacheDuration` elapses
+/// per SAML Metadata Errata E94.
+#[tokio::test]
+async fn get_shared_reuses_arc_on_warm_hit_and_refreshes_on_staleness() {
+    let clock = TestClock::new();
+    let body = idp_metadata("https://idp.example.com/shared", Some("PT60S"), None);
+    let fetcher = MockFetcher::serving(&body);
+    let client = MdqClient::with_fetcher("https://mdq.example.org/", fetcher.clone())
+        .allow_unverified()
+        .with_clock(clock.as_fn());
+
+    let first = client
+        .get_shared("https://idp.example.com/shared")
+        .await
+        .unwrap();
+    let second = client
+        .get_shared("https://idp.example.com/shared")
+        .await
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "warm get_shared hits must return the exact same Arc allocation"
+    );
+    assert_eq!(fetcher.calls(), 1);
+
+    // Advancing past cacheDuration must trigger a refresh and publish a new
+    // immutable snapshot without mutating the old Arc held by earlier callers.
+    clock.advance(61);
+    let refreshed = client
+        .get_shared("https://idp.example.com/shared")
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first, &refreshed));
+    assert_eq!(fetcher.calls(), 2);
+}
+
+/// Verify that static-file mode [`MdqClient::get_shared`] reuses the same
+/// `Arc<CachedMetadata>` across repeated lookups (avoiding per-request
+/// `EntityDescriptor` clones) while still refusing expired metadata once
+/// `validUntil` passes (E94).
+#[tokio::test]
+async fn get_shared_static_mode_reuses_arc_and_enforces_expiry() {
+    let clock = TestClock::new();
+    let valid_until = (clock.as_fn())()
+        .checked_add(Duration::from_secs(60))
+        .unwrap();
+    let body = idp_metadata(
+        "https://idp.example.com/static-shared",
+        None,
+        Some(&valid_until.to_string()),
+    );
+    let path =
+        std::env::temp_dir().join(format!("gamlastan-mdq-shared-{}.xml", std::process::id()));
+    std::fs::write(&path, &body).unwrap();
+    let client = MdqClient::new("https://unused/")
+        .allow_unverified()
+        .with_clock(clock.as_fn())
+        .into_static_file(&path, "https://idp.example.com/static-shared")
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let first = client
+        .get_shared("https://idp.example.com/static-shared")
+        .await
+        .unwrap();
+    let second = client
+        .get_shared("https://idp.example.com/static-shared")
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+
+    // Once `validUntil` is reached, static-file metadata has no upstream URL to
+    // refresh from and must fail closed with `MetadataError::Expired`.
+    clock.advance(61);
+    let err = client
+        .get_shared("https://idp.example.com/static-shared")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MdqError::Metadata(MetadataError::Expired(_))));
+}
+
+/// Regression test: an `md:EntitiesDescriptor` aggregate that triggers
+/// `uppsala`'s compact-to-mutable DOM fallback (where `resolve_namespace_id`
+/// returns `None`) must still detect `<ds:Signature>`, verify the aggregate
+/// signature, and select the requested `EntityDescriptor` via QName matching.
+#[tokio::test]
+async fn aggregate_verification_and_selection_work_on_mutable_documents() {
+    let overflow_tag = "a".repeat(u16::MAX as usize + 1);
+    let target_id = "https://sp.example.com/mutable-agg";
+    let agg_id = "_mutable_agg_1";
+    let template = signature_template(agg_id, &cert_b64());
+    let unsigned_agg = format!(
+        r#"<?xml version="1.0"?><md:EntitiesDescriptor xmlns:md="{MD_NS}" ID="{agg_id}" Name="urn:test:mutable">{template}<md:Extensions><{overflow_tag}/></md:Extensions>{target}</md:EntitiesDescriptor>"#,
+        target = sp_entity(target_id),
+    );
+    let signed_agg = signer().sign_enveloped(&unsigned_agg).unwrap();
+
+    // Confirm the signed aggregate genuinely parses into mutable storage.
+    let parsed = gamlastan::xml::parse_secure_metadata(&signed_agg).unwrap();
+    assert!(
+        !parsed.is_compact(),
+        "test fixture must trigger uppsala mutable fallback"
+    );
+
+    // 1. Signed aggregate verifies and resolves the requested entity cleanly.
+    let clock = TestClock::new();
+    let fetcher = MockFetcher::serving(&signed_agg);
+    let client = MdqClient::with_fetcher("https://mdq.example.com/", fetcher)
+        .add_signing_cert_pem(SIGN_CERT_PEM.as_bytes())
+        .unwrap()
+        .with_clock(clock.as_fn());
+
+    let entity = client.get(target_id).await.unwrap();
+    assert_eq!(entity.entity_id, target_id);
+
+    // 2. Unsigned aggregate overflowing compact storage must still be rejected
+    //    as `MdqError::Unsigned` (not `MdqError::UnexpectedRoot`).
+    let unsigned_no_sig = format!(
+        r#"<?xml version="1.0"?><md:EntitiesDescriptor xmlns:md="{MD_NS}" ID="{agg_id}" Name="urn:test:mutable"><md:Extensions><{overflow_tag}/></md:Extensions>{target}</md:EntitiesDescriptor>"#,
+        target = sp_entity(target_id),
+    );
+    let unsigned_client = MdqClient::with_fetcher(
+        "https://mdq.example.com/",
+        MockFetcher::serving(&unsigned_no_sig),
+    )
+    .add_signing_cert_pem(SIGN_CERT_PEM.as_bytes())
+    .unwrap()
+    .with_clock(clock.as_fn());
+
+    let err = unsigned_client.get(target_id).await.unwrap_err();
+    assert!(
+        matches!(err, MdqError::Unsigned),
+        "expected MdqError::Unsigned, got {err:?}"
+    );
+}

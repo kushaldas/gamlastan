@@ -334,33 +334,85 @@ impl<'a> SamlDeserialize<'a> for ResponseRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
         verify_element(doc, node, SAML_PROTOCOL_NS, "Response")?;
 
-        // Reject smuggled protocol *request* elements. A well-formed Response's
-        // only protocol-namespace children are Status (and, per binding, an
-        // enveloped Signature/Extensions); a nested request such as
-        // AuthnRequest is never legitimate and is a classic wrapping vector, so
-        // fail closed if one appears as a direct child.
-        for forbidden in FORBIDDEN_RESPONSE_CHILDREN {
-            if !find_child_elements(doc, node, SAML_PROTOCOL_NS, forbidden).is_empty() {
-                return Err(XmlError::UnexpectedElement(format!(
-                    "{forbidden} element is not allowed inside a SAML Response"
-                )));
+        // Single pass over Response children: checks for forbidden smuggled
+        // protocol requests, locates Issuer/Signature/Status, and collects
+        // Assertion/EncryptedAssertion nodes without 14 separate child scans.
+        let mut issuer_node = None;
+        let mut has_signature = false;
+        let mut status_node = None;
+        let mut assertion_nodes = Vec::new();
+        let mut encrypted_assertion_nodes = Vec::new();
+
+        for child in doc.children_iter(node) {
+            let Some((ns, _, local)) = doc.element_qname_parts(child) else {
+                continue;
+            };
+            if ns == Some(SAML_PROTOCOL_NS) {
+                if local == "Status" {
+                    if status_node.is_none() {
+                        status_node = Some(child);
+                    }
+                } else if FORBIDDEN_RESPONSE_CHILDREN.contains(&local) {
+                    return Err(XmlError::UnexpectedElement(format!(
+                        "{local} element is not allowed inside a SAML Response"
+                    )));
+                }
+            } else if ns == Some(SAML_ASSERTION_NS) {
+                match local {
+                    "Issuer" if issuer_node.is_none() => issuer_node = Some(child),
+                    "Assertion" => assertion_nodes.push(child),
+                    "EncryptedAssertion" => encrypted_assertion_nodes.push(child),
+                    _ => {}
+                }
+            } else if ns == Some(XMLDSIG_NS) && local == "Signature" {
+                has_signature = true;
             }
         }
 
-        let base = parse_response_base(doc, node)?;
+        let id = required_attribute(doc, node, "ID")?;
+        let version_str = required_attribute(doc, node, "Version")?;
+        let version = SamlVersion::try_from_str(version_str).ok_or_else(|| {
+            XmlError::InvalidAttributeValue {
+                element: "Response".to_string(),
+                attribute: "Version".to_string(),
+                value: version_str.to_string(),
+            }
+        })?;
+        let issue_instant = parse_datetime_attr(doc, node, "IssueInstant")?;
+        let destination = optional_attribute(doc, node, "Destination");
+        let consent = optional_attribute(doc, node, "Consent");
+        let in_response_to = optional_attribute(doc, node, "InResponseTo");
+
+        let issuer = issuer_node
+            .map(|n| IssuerRef::from_xml(doc, n))
+            .transpose()?;
+        let status_node = status_node.ok_or_else(|| XmlError::MissingElement {
+            parent: "StatusResponseType".to_string(),
+            element: "Status".to_string(),
+        })?;
+        let status = StatusRef::from_xml(doc, status_node)?;
+
+        let base = ResponseBaseRef {
+            id,
+            version,
+            issue_instant,
+            destination,
+            consent,
+            issuer,
+            has_signature,
+            in_response_to,
+            status,
+        };
 
         // Assertion elements (per E26: multiple allowed)
-        let assertion_nodes = find_child_elements(doc, node, SAML_ASSERTION_NS, "Assertion");
         let mut assertions = Vec::with_capacity(assertion_nodes.len());
         for assertion_node in assertion_nodes {
             assertions.push(AssertionRef::from_xml(doc, assertion_node)?);
         }
 
         // EncryptedAssertion elements
-        let enc_assertion_nodes =
-            find_child_elements(doc, node, SAML_ASSERTION_NS, "EncryptedAssertion");
-        let mut encrypted_assertions = Vec::with_capacity(enc_assertion_nodes.len());
-        for enc_node in enc_assertion_nodes {
+        let mut encrypted_assertions = Vec::with_capacity(encrypted_assertion_nodes.len());
+        for enc_node in encrypted_assertion_nodes {
             encrypted_assertions.push(EncryptedAssertionRef::from_xml(doc, enc_node)?);
         }
 
@@ -524,12 +576,11 @@ impl<'a> SamlDeserialize<'a> for ArtifactResponseRef<'a> {
         // We store its raw XML source as bytes.
         let mut message: Option<&'a [u8]> = None;
         for child in doc.children_iter(node) {
-            if let Some(elem) = doc.element(child) {
-                // Skip standard StatusResponseType children
-                if elem.matches_name_ns(SAML_ASSERTION_NS, "Issuer")
-                    || elem.matches_name_ns(XMLDSIG_NS, "Signature")
-                    || elem.matches_name_ns(SAML_PROTOCOL_NS, "Status")
-                    || elem.matches_name_ns(SAML_PROTOCOL_NS, "Extensions")
+            if let Some((ns, _, local)) = doc.element_qname_parts(child) {
+                // Skip standard StatusResponseType children without materializing view_cache.
+                if (ns == Some(SAML_ASSERTION_NS) && local == "Issuer")
+                    || (ns == Some(XMLDSIG_NS) && local == "Signature")
+                    || (ns == Some(SAML_PROTOCOL_NS) && matches!(local, "Status" | "Extensions"))
                 {
                     continue;
                 }

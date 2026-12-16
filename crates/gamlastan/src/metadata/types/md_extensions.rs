@@ -209,23 +209,23 @@ fn walk(
     out: &mut MdExtensions,
 ) {
     for child in doc.children_iter(node) {
-        let Some(elem) = doc.element(child) else {
+        // Use zero-materialization QName/attribute lookups so compact documents
+        // never populate uppsala's lazy view cache.
+        let Some((ns, _, local)) = doc.element_qname_parts(child) else {
             continue;
         };
-        let ns = elem.name.namespace_uri.as_deref();
-        let local: &str = &elem.name.local_name;
 
         let mut child_in_entity_attributes = in_entity_attributes;
         if ns == Some(MDRPI_NS) && local == "RegistrationInfo" {
             if out.registration_authority.is_none() {
-                if let Some(ra) = elem.get_attribute("registrationAuthority") {
+                if let Some(ra) = doc.get_attribute(child, "registrationAuthority") {
                     out.registration_authority = Some(ra.to_string());
                 }
             }
         } else if ns == Some(MDATTR_NS) && local == "EntityAttributes" {
             child_in_entity_attributes = true;
         } else if in_entity_attributes && ns == Some(SAML_ASSERTION_NS) && local == "Attribute" {
-            if let Some(name) = elem.get_attribute("Name") {
+            if let Some(name) = doc.get_attribute(child, "Name") {
                 let values = attribute_values(doc, child);
                 out.entity_attributes.push((name.to_string(), values));
             }
@@ -237,11 +237,11 @@ fn walk(
             }
             continue;
         } else if ns == Some(ALGSUPPORT_NS) && local == "SigningMethod" {
-            if let Some(alg) = elem.get_attribute("Algorithm") {
+            if let Some(alg) = doc.get_attribute(child, "Algorithm") {
                 out.signing_methods.push(alg.to_string());
             }
         } else if ns == Some(ALGSUPPORT_NS) && local == "DigestMethod" {
-            if let Some(alg) = elem.get_attribute("Algorithm") {
+            if let Some(alg) = doc.get_attribute(child, "Algorithm") {
                 out.digest_methods.push(alg.to_string());
             }
         }
@@ -255,12 +255,10 @@ fn walk(
 fn attribute_values(doc: &crate::xml::Document<'_>, attr_node: crate::xml::NodeId) -> Vec<String> {
     let mut values = Vec::new();
     for child in doc.children_iter(attr_node) {
-        let Some(elem) = doc.element(child) else {
+        let Some((ns, _, local)) = doc.element_qname_parts(child) else {
             continue;
         };
-        if elem.name.namespace_uri.as_deref() == Some(SAML_ASSERTION_NS)
-            && elem.name.local_name == "AttributeValue"
-        {
+        if ns == Some(SAML_ASSERTION_NS) && local == "AttributeValue" {
             // Deep gather (not first-text-node) so a comment/CDATA cannot
             // truncate the value below what the signature covers.
             let text = doc.text_content_deep(child).trim().to_string();
@@ -280,10 +278,10 @@ fn element_text(doc: &crate::xml::Document<'_>, node: crate::xml::NodeId) -> Str
     doc.text_content_deep(node).trim().to_string()
 }
 
-/// The `xml:lang` of an element, if present.
-fn element_lang(elem: &crate::xml::uppsala::Element<'_>) -> Option<String> {
-    elem.get_attribute_ns(XML_NS, "lang")
-        .or_else(|| elem.get_attribute("xml:lang"))
+/// The `xml:lang` of an element, if present (zero-materialization).
+fn element_lang(doc: &crate::xml::Document<'_>, node: crate::xml::NodeId) -> Option<String> {
+    doc.get_attribute_ns(node, XML_NS, "lang")
+        .or_else(|| doc.get_attribute(node, "xml:lang"))
         .map(str::to_string)
 }
 
@@ -291,14 +289,14 @@ fn element_lang(elem: &crate::xml::uppsala::Element<'_>) -> Option<String> {
 fn parse_ui_info(doc: &crate::xml::Document<'_>, node: crate::xml::NodeId) -> UiInfo {
     let mut info = UiInfo::default();
     for child in doc.children_iter(node) {
-        let Some(elem) = doc.element(child) else {
+        let Some((ns, _, local)) = doc.element_qname_parts(child) else {
             continue;
         };
-        if elem.name.namespace_uri.as_deref() != Some(MDUI_NS) {
+        if ns != Some(MDUI_NS) {
             continue;
         }
-        let lang = element_lang(elem);
-        match elem.name.local_name.as_ref() {
+        let lang = element_lang(doc, child);
+        match local {
             "DisplayName" => info.display_names.push(LocalizedText {
                 lang,
                 value: element_text(doc, child),
@@ -321,8 +319,12 @@ fn parse_ui_info(doc: &crate::xml::Document<'_>, node: crate::xml::NodeId) -> Ui
             }),
             "Logo" => info.logos.push(UiLogo {
                 lang,
-                width: elem.get_attribute("width").and_then(|s| s.parse().ok()),
-                height: elem.get_attribute("height").and_then(|s| s.parse().ok()),
+                width: doc
+                    .get_attribute(child, "width")
+                    .and_then(|s| s.parse().ok()),
+                height: doc
+                    .get_attribute(child, "height")
+                    .and_then(|s| s.parse().ok()),
                 url: element_text(doc, child),
             }),
             _ => {}

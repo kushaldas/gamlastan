@@ -4,20 +4,28 @@
 // borrowed SAML metadata type, with all &str fields borrowing from the
 // document buffer.
 //
+// Performance design (matching uppsala 0.12's compact-arena DOM):
+// - Never call `doc.element(node)` on hot paths, because that materializes
+//   uppsala's lazy `view_cache` (`OnceLock<NodeData>` + `Vec<Attribute>`).
+// - Resolve the 4 metadata namespace URIs to compact 12-bit `u16` IDs once per
+//   document (`MdNsIds`) so per-child matching is a single integer compare.
+// - Walk each element's direct children in a single pass instead of calling
+//   `find_child_element` / `find_child_elements` 10-16 times per descriptor.
+//
 // References:
 // - saml-metadata-2.0-os Sections 2.2-2.5
 // - Errata: E62, E68, E69, E76, E91
 
 use uppsala::{Document, NodeId};
 
-use crate::core::assertion::attribute::AttributeRef;
-use crate::core::namespace::{SAML_ASSERTION_NS, SAML_METADATA_NS, XMLDSIG_NS};
+use crate::core::assertion::attribute::{AttributeRef, AttributeValueRef};
+use crate::core::namespace::{SAML_ASSERTION_NS, SAML_METADATA_NS, XMLDSIG_NS, XMLENC_NS};
 
 use crate::xml::deserialize::SamlDeserialize;
 use crate::xml::error::XmlError;
 use crate::xml::helpers::{
-    find_child_element, find_child_elements, optional_attribute, parse_optional_bool_attr,
-    parse_optional_datetime_attr, parse_optional_u16_attr, required_attribute, verify_element,
+    optional_attribute, parse_optional_bool_attr, parse_optional_datetime_attr,
+    parse_optional_u16_attr, required_attribute, verify_element,
 };
 
 use crate::metadata::types::additional::AdditionalMetadataLocationRef;
@@ -43,10 +51,92 @@ use crate::metadata::types::sp::{
 /// XML namespace for xml:lang attribute.
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
+/// Pre-resolved interned namespace IDs for compact `uppsala` documents.
+///
+/// Resolving these once at the metadata entry point replaces millions of
+/// 36-byte namespace URI string comparisons on large aggregates (such as the
+/// 95 MB eduGAIN feed) with `u16` equality checks.
+#[derive(Clone, Copy)]
+struct MdNsIds {
+    compact: bool,
+    md: Option<u16>,
+    saml: Option<u16>,
+    dsig: Option<u16>,
+    xenc: Option<u16>,
+}
+
+/// Namespace classification of a direct child element during single-pass
+/// metadata deserialization.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MdNs {
+    Md,
+    Saml,
+    Dsig,
+    Xenc,
+    Other,
+}
+
+impl MdNsIds {
+    /// Resolve all metadata-relevant namespace URIs once for `doc`.
+    #[inline]
+    fn resolve(doc: &Document<'_>) -> Self {
+        let compact = doc.is_compact();
+        if compact {
+            Self {
+                compact: true,
+                md: doc.resolve_namespace_id(SAML_METADATA_NS),
+                saml: doc.resolve_namespace_id(SAML_ASSERTION_NS),
+                dsig: doc.resolve_namespace_id(XMLDSIG_NS),
+                xenc: doc.resolve_namespace_id(XMLENC_NS),
+            }
+        } else {
+            Self {
+                compact: false,
+                md: None,
+                saml: None,
+                dsig: None,
+                xenc: None,
+            }
+        }
+    }
+
+    /// Classify `node` as `(MdNs, local_name)` without materializing `doc`'s
+    /// lazy view cache. Returns `None` for non-element nodes.
+    #[inline]
+    fn classify<'a>(&self, doc: &'a Document<'a>, node: NodeId) -> Option<(MdNs, &'a str)> {
+        if self.compact {
+            let (ns_id, _, local) = doc.element_ns_id_and_local(node)?;
+            let ns = if Some(ns_id) == self.md {
+                MdNs::Md
+            } else if Some(ns_id) == self.saml {
+                MdNs::Saml
+            } else if Some(ns_id) == self.dsig {
+                MdNs::Dsig
+            } else if Some(ns_id) == self.xenc {
+                MdNs::Xenc
+            } else {
+                MdNs::Other
+            };
+            Some((ns, local))
+        } else {
+            let (ns_uri, _, local) = doc.element_qname_parts(node)?;
+            let ns = match ns_uri {
+                Some(SAML_METADATA_NS) => MdNs::Md,
+                Some(SAML_ASSERTION_NS) => MdNs::Saml,
+                Some(XMLDSIG_NS) => MdNs::Dsig,
+                Some(XMLENC_NS) => MdNs::Xenc,
+                _ => MdNs::Other,
+            };
+            Some((ns, local))
+        }
+    }
+}
+
 // ── Endpoint ───────────────────────────────────────────────────────────────
 
 /// Deserialize an EndpointRef from any element with EndpointType attributes.
 /// Does NOT verify the element name since it's used for various endpoint elements.
+#[inline]
 fn deserialize_endpoint_ref<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
@@ -62,6 +152,7 @@ fn deserialize_endpoint_ref<'a>(
 }
 
 /// Deserialize an IndexedEndpointRef from any element with IndexedEndpointType attributes.
+#[inline]
 fn deserialize_indexed_endpoint_ref<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
@@ -70,8 +161,8 @@ fn deserialize_indexed_endpoint_ref<'a>(
     let index =
         parse_optional_u16_attr(doc, node, "index")?.ok_or_else(|| XmlError::MissingAttribute {
             element: doc
-                .element(node)
-                .map(|e| e.name.local_name.to_string())
+                .element_qname_parts(node)
+                .map(|(_, _, local)| local.to_string())
                 .unwrap_or_default(),
             attribute: "index".to_string(),
         })?;
@@ -85,34 +176,44 @@ fn deserialize_indexed_endpoint_ref<'a>(
 
 // ── Localized types ────────────────────────────────────────────────────────
 
+/// Read `xml:lang` without materializing `doc`'s view cache.
+#[inline]
+fn localized_lang<'a>(doc: &'a Document<'a>, node: NodeId) -> &'a str {
+    doc.get_attribute_ns(node, XML_NS, "lang")
+        .or_else(|| optional_attribute(doc, node, "xml:lang"))
+        .unwrap_or("en")
+}
+
+/// Deserialize a localized name element (`OrganizationName`,
+/// `OrganizationDisplayName`, `ServiceName`, `ServiceDescription`) using
+/// zero-materialization attribute and text accessors.
+#[inline]
 fn deserialize_localized_name_ref<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
 ) -> Result<LocalizedNameRef<'a>, XmlError> {
-    let lang = doc
-        .element(node)
-        .and_then(|e| e.get_attribute_ns(XML_NS, "lang"))
-        .or_else(|| optional_attribute(doc, node, "xml:lang"))
-        .unwrap_or("en");
+    let lang = localized_lang(doc, node);
     let value = doc.element_text(node).unwrap_or("");
     Ok(LocalizedNameRef { lang, value })
 }
 
+/// Deserialize a localized URI element (`OrganizationURL`) using
+/// zero-materialization attribute and text accessors.
+#[inline]
 fn deserialize_localized_uri_ref<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
 ) -> Result<LocalizedUriRef<'a>, XmlError> {
-    let lang = doc
-        .element(node)
-        .and_then(|e| e.get_attribute_ns(XML_NS, "lang"))
-        .or_else(|| optional_attribute(doc, node, "xml:lang"))
-        .unwrap_or("en");
+    let lang = localized_lang(doc, node);
     let value = doc.element_text(node).unwrap_or("");
     Ok(LocalizedUriRef { lang, value })
 }
 
 // ── Extensions ─────────────────────────────────────────────────────────────
 
+/// Capture the raw source slice of an `<md:Extensions>` element without
+/// re-serializing or copying its bytes.
+#[inline]
 fn deserialize_extensions_ref<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
@@ -125,29 +226,49 @@ fn deserialize_extensions_ref<'a>(
 
 // ── EncryptionMethod ───────────────────────────────────────────────────────
 
+/// Deserialize `<md:EncryptionMethod>` (or `<xenc:EncryptionMethod>`) in a
+/// single child pass, preferring metadata-namespace `KeySize`/`OAEPparams`
+/// over XML-Enc-namespace fallbacks per SAML Metadata 2.4.1.1.
 fn deserialize_encryption_method_ref<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
+    ns: MdNsIds,
 ) -> Result<EncryptionMethodRef<'a>, XmlError> {
     let algorithm = required_attribute(doc, node, "Algorithm")?;
-    // KeySize child element (optional)
-    let key_size = find_child_element(doc, node, SAML_METADATA_NS, "KeySize")
-        .or_else(|| {
-            // KeySize may be in xenc namespace
-            find_child_element(doc, node, "http://www.w3.org/2001/04/xmlenc#", "KeySize")
-        })
+    let mut md_key_size = None;
+    let mut xenc_key_size = None;
+    let mut md_oaep = None;
+    let mut xenc_oaep = None;
+
+    // Only scan children when the element is non-empty (most EncryptionMethod
+    // tags are self-closing).
+    if doc.first_content_child(node).is_some() {
+        for child in doc.children_iter(node) {
+            let Some((cns, local)) = ns.classify(doc, child) else {
+                continue;
+            };
+            match (cns, local) {
+                (MdNs::Md, "KeySize") if md_key_size.is_none() => md_key_size = Some(child),
+                (MdNs::Xenc, "KeySize") if xenc_key_size.is_none() => xenc_key_size = Some(child),
+                (MdNs::Md, "OAEPparams") if md_oaep.is_none() => md_oaep = Some(child),
+                (MdNs::Xenc, "OAEPparams") if xenc_oaep.is_none() => xenc_oaep = Some(child),
+                _ => {}
+            }
+        }
+    }
+
+    let key_size = md_key_size
+        .or(xenc_key_size)
         .map(|n| {
             let text = doc.element_text(n).unwrap_or("");
             text.parse::<u32>()
                 .map_err(|_| XmlError::InvalidInteger(text.to_string()))
         })
         .transpose()?;
-    // OAEPparams child element (optional)
-    let oaep_params = find_child_element(doc, node, SAML_METADATA_NS, "OAEPparams")
-        .or_else(|| {
-            find_child_element(doc, node, "http://www.w3.org/2001/04/xmlenc#", "OAEPparams")
-        })
+    let oaep_params = md_oaep
+        .or(xenc_oaep)
         .map(|n| doc.element_text(n).unwrap_or(""));
+
     Ok(EncryptionMethodRef {
         algorithm,
         key_size,
@@ -157,9 +278,15 @@ fn deserialize_encryption_method_ref<'a>(
 
 // ── KeyDescriptor ──────────────────────────────────────────────────────────
 
+/// Deserialize `<md:KeyDescriptor>` in a single pass over its direct children.
+///
+/// Metadata-namespace `EncryptionMethod` entries are collected ahead of
+/// `xenc:EncryptionMethod` entries to preserve the exact ordering of the
+/// original two-pass lookup without walking the child list twice.
 fn deserialize_key_descriptor_ref<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
+    ns: MdNsIds,
 ) -> Result<KeyDescriptorRef<'a>, XmlError> {
     let use_ = optional_attribute(doc, node, "use")
         .map(|s| {
@@ -172,26 +299,31 @@ fn deserialize_key_descriptor_ref<'a>(
         })
         .transpose()?;
 
-    // ds:KeyInfo - store raw XML
-    let key_info_xml = find_child_element(doc, node, XMLDSIG_NS, "KeyInfo")
-        .map(|n| doc.node_source(n).unwrap_or(""))
-        .unwrap_or("");
-
-    // EncryptionMethod elements (in md namespace)
-    let em_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "EncryptionMethod");
-    // Also check xenc namespace
+    let mut key_info_xml: &'a str = "";
+    let mut saw_key_info = false;
     let mut encryption_methods = Vec::new();
-    for em_node in &em_nodes {
-        encryption_methods.push(deserialize_encryption_method_ref(doc, *em_node)?);
+    let mut xenc_encryption_methods = Vec::new();
+
+    for child in doc.children_iter(node) {
+        let Some((cns, local)) = ns.classify(doc, child) else {
+            continue;
+        };
+        match (cns, local) {
+            (MdNs::Dsig, "KeyInfo") if !saw_key_info => {
+                saw_key_info = true;
+                key_info_xml = doc.node_source(child).unwrap_or("");
+            }
+            (MdNs::Md, "EncryptionMethod") => {
+                encryption_methods.push(deserialize_encryption_method_ref(doc, child, ns)?);
+            }
+            (MdNs::Xenc, "EncryptionMethod") => {
+                xenc_encryption_methods.push(deserialize_encryption_method_ref(doc, child, ns)?);
+            }
+            _ => {}
+        }
     }
-    let xenc_em_nodes = find_child_elements(
-        doc,
-        node,
-        "http://www.w3.org/2001/04/xmlenc#",
-        "EncryptionMethod",
-    );
-    for em_node in &xenc_em_nodes {
-        encryption_methods.push(deserialize_encryption_method_ref(doc, *em_node)?);
+    if !xenc_encryption_methods.is_empty() {
+        encryption_methods.extend(xenc_encryption_methods);
     }
 
     Ok(KeyDescriptorRef {
@@ -203,30 +335,37 @@ fn deserialize_key_descriptor_ref<'a>(
 
 // ── Organization ───────────────────────────────────────────────────────────
 
+/// Deserialize `<md:Organization>` in a single pass over its direct children,
+/// avoiding four separate child-list traversals per entity in large aggregates.
 fn deserialize_organization_ref<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
+    ns: MdNsIds,
 ) -> Result<OrganizationRef<'a>, XmlError> {
-    let extensions = find_child_element(doc, node, SAML_METADATA_NS, "Extensions")
-        .map(|n| deserialize_extensions_ref(doc, n))
-        .transpose()?;
+    let mut extensions = None;
+    let mut organization_names = Vec::new();
+    let mut organization_display_names = Vec::new();
+    let mut organization_urls = Vec::new();
 
-    let name_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "OrganizationName");
-    let mut organization_names = Vec::with_capacity(name_nodes.len());
-    for n in name_nodes {
-        organization_names.push(deserialize_localized_name_ref(doc, n)?);
-    }
-
-    let display_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "OrganizationDisplayName");
-    let mut organization_display_names = Vec::with_capacity(display_nodes.len());
-    for n in display_nodes {
-        organization_display_names.push(deserialize_localized_name_ref(doc, n)?);
-    }
-
-    let url_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "OrganizationURL");
-    let mut organization_urls = Vec::with_capacity(url_nodes.len());
-    for n in url_nodes {
-        organization_urls.push(deserialize_localized_uri_ref(doc, n)?);
+    for child in doc.children_iter(node) {
+        let Some((MdNs::Md, local)) = ns.classify(doc, child) else {
+            continue;
+        };
+        match local {
+            "Extensions" if extensions.is_none() => {
+                extensions = Some(deserialize_extensions_ref(doc, child)?);
+            }
+            "OrganizationName" => {
+                organization_names.push(deserialize_localized_name_ref(doc, child)?);
+            }
+            "OrganizationDisplayName" => {
+                organization_display_names.push(deserialize_localized_name_ref(doc, child)?);
+            }
+            "OrganizationURL" => {
+                organization_urls.push(deserialize_localized_uri_ref(doc, child)?);
+            }
+            _ => {}
+        }
     }
 
     Ok(OrganizationRef {
@@ -239,9 +378,12 @@ fn deserialize_organization_ref<'a>(
 
 // ── ContactPerson ──────────────────────────────────────────────────────────
 
+/// Deserialize `<md:ContactPerson>` in a single pass over its direct children
+/// (reusing the document-level `MdNsIds` to avoid repeated namespace URI scans).
 fn deserialize_contact_person_ref<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
+    ns: MdNsIds,
 ) -> Result<ContactPersonRef<'a>, XmlError> {
     let contact_type_str = required_attribute(doc, node, "contactType")?;
     let contact_type: ContactType =
@@ -253,29 +395,38 @@ fn deserialize_contact_person_ref<'a>(
                 value: contact_type_str.to_string(),
             })?;
 
-    let extensions = find_child_element(doc, node, SAML_METADATA_NS, "Extensions")
-        .map(|n| deserialize_extensions_ref(doc, n))
-        .transpose()?;
+    let mut extensions = None;
+    let mut company = None;
+    let mut given_name = None;
+    let mut sur_name = None;
+    let mut email_addresses = Vec::new();
+    let mut telephone_numbers = Vec::new();
 
-    let company = find_child_element(doc, node, SAML_METADATA_NS, "Company")
-        .map(|n| doc.element_text(n).unwrap_or(""));
-
-    let given_name = find_child_element(doc, node, SAML_METADATA_NS, "GivenName")
-        .map(|n| doc.element_text(n).unwrap_or(""));
-
-    let sur_name = find_child_element(doc, node, SAML_METADATA_NS, "SurName")
-        .map(|n| doc.element_text(n).unwrap_or(""));
-
-    let email_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "EmailAddress");
-    let mut email_addresses = Vec::with_capacity(email_nodes.len());
-    for n in email_nodes {
-        email_addresses.push(doc.element_text(n).unwrap_or(""));
-    }
-
-    let phone_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "TelephoneNumber");
-    let mut telephone_numbers = Vec::with_capacity(phone_nodes.len());
-    for n in phone_nodes {
-        telephone_numbers.push(doc.element_text(n).unwrap_or(""));
+    for child in doc.children_iter(node) {
+        let Some((MdNs::Md, local)) = ns.classify(doc, child) else {
+            continue;
+        };
+        match local {
+            "Extensions" if extensions.is_none() => {
+                extensions = Some(deserialize_extensions_ref(doc, child)?);
+            }
+            "Company" if company.is_none() => {
+                company = Some(doc.element_text(child).unwrap_or(""));
+            }
+            "GivenName" if given_name.is_none() => {
+                given_name = Some(doc.element_text(child).unwrap_or(""));
+            }
+            "SurName" if sur_name.is_none() => {
+                sur_name = Some(doc.element_text(child).unwrap_or(""));
+            }
+            "EmailAddress" => {
+                email_addresses.push(doc.element_text(child).unwrap_or(""));
+            }
+            "TelephoneNumber" => {
+                telephone_numbers.push(doc.element_text(child).unwrap_or(""));
+            }
+            _ => {}
+        }
     }
 
     Ok(ContactPersonRef {
@@ -291,6 +442,9 @@ fn deserialize_contact_person_ref<'a>(
 
 // ── AdditionalMetadataLocation ─────────────────────────────────────────────
 
+/// Deserialize `<md:AdditionalMetadataLocation>` without materializing
+/// `uppsala`'s view cache.
+#[inline]
 fn deserialize_additional_metadata_location_ref<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
@@ -303,9 +457,12 @@ fn deserialize_additional_metadata_location_ref<'a>(
     })
 }
 
-// ── RoleDescriptorBase ─────────────────────────────────────────────────────
+// ── RoleDescriptorBase & SsoDescriptorBase (attribute helpers) ──────────────
 
-fn deserialize_role_descriptor_base_ref<'a>(
+/// Parse the attributes shared by every `RoleDescriptorType` element without
+/// touching its children (children are dispatched in a single fused pass by
+/// each concrete role descriptor).
+fn parse_role_descriptor_attrs<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
 ) -> Result<RoleDescriptorBaseRef<'a>, XmlError> {
@@ -313,30 +470,8 @@ fn deserialize_role_descriptor_base_ref<'a>(
     let valid_until = parse_optional_datetime_attr(doc, node, "validUntil")?;
     let cache_duration = optional_attribute(doc, node, "cacheDuration");
     let error_url = optional_attribute(doc, node, "errorURL");
-
-    // protocolSupportEnumeration is required, space-separated
     let pse_str = required_attribute(doc, node, "protocolSupportEnumeration")?;
     let protocol_support_enumeration: Vec<&str> = pse_str.split_whitespace().collect();
-
-    let extensions = find_child_element(doc, node, SAML_METADATA_NS, "Extensions")
-        .map(|n| deserialize_extensions_ref(doc, n))
-        .transpose()?;
-
-    let kd_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "KeyDescriptor");
-    let mut key_descriptors = Vec::with_capacity(kd_nodes.len());
-    for n in kd_nodes {
-        key_descriptors.push(deserialize_key_descriptor_ref(doc, n)?);
-    }
-
-    let organization = find_child_element(doc, node, SAML_METADATA_NS, "Organization")
-        .map(|n| deserialize_organization_ref(doc, n))
-        .transpose()?;
-
-    let cp_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "ContactPerson");
-    let mut contact_persons = Vec::with_capacity(cp_nodes.len());
-    for n in cp_nodes {
-        contact_persons.push(deserialize_contact_person_ref(doc, n)?);
-    }
 
     Ok(RoleDescriptorBaseRef {
         id,
@@ -344,124 +479,191 @@ fn deserialize_role_descriptor_base_ref<'a>(
         cache_duration,
         protocol_support_enumeration,
         error_url,
-        extensions,
-        key_descriptors,
-        organization,
-        contact_persons,
+        extensions: None,
+        key_descriptors: Vec::new(),
+        organization: None,
+        contact_persons: Vec::new(),
     })
 }
 
-// ── SsoDescriptorBase ──────────────────────────────────────────────────────
-
-fn deserialize_sso_descriptor_base_ref<'a>(
+/// Dispatch a child belonging to `RoleDescriptorBase` (returns `true` if handled).
+#[inline]
+fn handle_role_base_child<'a>(
     doc: &'a Document<'a>,
-    node: NodeId,
-) -> Result<SsoDescriptorBaseRef<'a>, XmlError> {
-    let base = deserialize_role_descriptor_base_ref(doc, node)?;
-
-    let ars_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "ArtifactResolutionService");
-    let mut artifact_resolution_services = Vec::with_capacity(ars_nodes.len());
-    for n in ars_nodes {
-        artifact_resolution_services.push(deserialize_indexed_endpoint_ref(doc, n)?);
+    child: NodeId,
+    local: &str,
+    ns: MdNsIds,
+    base: &mut RoleDescriptorBaseRef<'a>,
+) -> Result<bool, XmlError> {
+    match local {
+        "Extensions" => {
+            if base.extensions.is_none() {
+                base.extensions = Some(deserialize_extensions_ref(doc, child)?);
+            }
+            Ok(true)
+        }
+        "KeyDescriptor" => {
+            base.key_descriptors
+                .push(deserialize_key_descriptor_ref(doc, child, ns)?);
+            Ok(true)
+        }
+        "Organization" => {
+            if base.organization.is_none() {
+                base.organization = Some(deserialize_organization_ref(doc, child, ns)?);
+            }
+            Ok(true)
+        }
+        "ContactPerson" => {
+            base.contact_persons
+                .push(deserialize_contact_person_ref(doc, child, ns)?);
+            Ok(true)
+        }
+        _ => Ok(false),
     }
+}
 
-    let slo_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "SingleLogoutService");
-    let mut single_logout_services = Vec::with_capacity(slo_nodes.len());
-    for n in slo_nodes {
-        single_logout_services.push(deserialize_endpoint_ref(doc, n)?);
+/// Dispatch a child belonging to `SSODescriptorType` (returns `true` if handled).
+#[inline]
+fn handle_sso_base_child<'a>(
+    doc: &'a Document<'a>,
+    child: NodeId,
+    local: &str,
+    ns: MdNsIds,
+    sso_base: &mut SsoDescriptorBaseRef<'a>,
+) -> Result<bool, XmlError> {
+    if handle_role_base_child(doc, child, local, ns, &mut sso_base.base)? {
+        return Ok(true);
     }
-
-    let mnid_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "ManageNameIDService");
-    let mut manage_name_id_services = Vec::with_capacity(mnid_nodes.len());
-    for n in mnid_nodes {
-        manage_name_id_services.push(deserialize_endpoint_ref(doc, n)?);
+    match local {
+        "ArtifactResolutionService" => {
+            sso_base
+                .artifact_resolution_services
+                .push(deserialize_indexed_endpoint_ref(doc, child)?);
+            Ok(true)
+        }
+        "SingleLogoutService" => {
+            sso_base
+                .single_logout_services
+                .push(deserialize_endpoint_ref(doc, child)?);
+            Ok(true)
+        }
+        "ManageNameIDService" => {
+            sso_base
+                .manage_name_id_services
+                .push(deserialize_endpoint_ref(doc, child)?);
+            Ok(true)
+        }
+        "NameIDFormat" => {
+            sso_base
+                .name_id_formats
+                .push(doc.element_text(child).unwrap_or(""));
+            Ok(true)
+        }
+        _ => Ok(false),
     }
-
-    let nid_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "NameIDFormat");
-    let mut name_id_formats = Vec::with_capacity(nid_nodes.len());
-    for n in nid_nodes {
-        name_id_formats.push(doc.element_text(n).unwrap_or(""));
-    }
-
-    Ok(SsoDescriptorBaseRef {
-        base,
-        artifact_resolution_services,
-        single_logout_services,
-        manage_name_id_services,
-        name_id_formats,
-    })
 }
 
 // ── IdpSsoDescriptor ───────────────────────────────────────────────────────
 
+/// Deserialize `<md:IDPSSODescriptor>` in one fused child pass that handles
+/// `RoleDescriptorBase`, `SSODescriptorBase`, and IdP-specific children together
+/// so each child node is visited at most once.
+fn deserialize_idp_sso_descriptor_ref<'a>(
+    doc: &'a Document<'a>,
+    node: NodeId,
+    ns: MdNsIds,
+) -> Result<IdpSsoDescriptorRef<'a>, XmlError> {
+    let base = parse_role_descriptor_attrs(doc, node)?;
+    let want_authn_requests_signed =
+        parse_optional_bool_attr(doc, node, "WantAuthnRequestsSigned")?;
+    let mut sso_base = SsoDescriptorBaseRef {
+        base,
+        artifact_resolution_services: Vec::new(),
+        single_logout_services: Vec::new(),
+        manage_name_id_services: Vec::new(),
+        name_id_formats: Vec::new(),
+    };
+    let mut single_sign_on_services = Vec::new();
+    let mut name_id_mapping_services = Vec::new();
+    let mut assertion_id_request_services = Vec::new();
+    let mut attribute_profiles = Vec::new();
+    let mut attributes = Vec::new();
+
+    for child in doc.children_iter(node) {
+        let Some((cns, local)) = ns.classify(doc, child) else {
+            continue;
+        };
+        match cns {
+            MdNs::Md => {
+                if handle_sso_base_child(doc, child, local, ns, &mut sso_base)? {
+                    continue;
+                }
+                match local {
+                    "SingleSignOnService" => {
+                        single_sign_on_services.push(deserialize_endpoint_ref(doc, child)?);
+                    }
+                    "NameIDMappingService" => {
+                        name_id_mapping_services.push(deserialize_endpoint_ref(doc, child)?);
+                    }
+                    "AssertionIDRequestService" => {
+                        assertion_id_request_services.push(deserialize_endpoint_ref(doc, child)?);
+                    }
+                    "AttributeProfile" => {
+                        attribute_profiles.push(doc.element_text(child).unwrap_or(""));
+                    }
+                    _ => {}
+                }
+            }
+            MdNs::Saml if local == "Attribute" => {
+                attributes.push(AttributeRef::from_xml(doc, child)?);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(IdpSsoDescriptorRef {
+        sso_base,
+        want_authn_requests_signed,
+        single_sign_on_services,
+        name_id_mapping_services,
+        assertion_id_request_services,
+        attribute_profiles,
+        attributes,
+    })
+}
+
 impl<'a> SamlDeserialize<'a> for IdpSsoDescriptorRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
         verify_element(doc, node, SAML_METADATA_NS, "IDPSSODescriptor")?;
-        let sso_base = deserialize_sso_descriptor_base_ref(doc, node)?;
-        let want_authn_requests_signed =
-            parse_optional_bool_attr(doc, node, "WantAuthnRequestsSigned")?;
-
-        let sso_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "SingleSignOnService");
-        let mut single_sign_on_services = Vec::with_capacity(sso_nodes.len());
-        for n in sso_nodes {
-            single_sign_on_services.push(deserialize_endpoint_ref(doc, n)?);
-        }
-
-        let nidm_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "NameIDMappingService");
-        let mut name_id_mapping_services = Vec::with_capacity(nidm_nodes.len());
-        for n in nidm_nodes {
-            name_id_mapping_services.push(deserialize_endpoint_ref(doc, n)?);
-        }
-
-        let aidrs_nodes =
-            find_child_elements(doc, node, SAML_METADATA_NS, "AssertionIDRequestService");
-        let mut assertion_id_request_services = Vec::with_capacity(aidrs_nodes.len());
-        for n in aidrs_nodes {
-            assertion_id_request_services.push(deserialize_endpoint_ref(doc, n)?);
-        }
-
-        let ap_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "AttributeProfile");
-        let mut attribute_profiles = Vec::with_capacity(ap_nodes.len());
-        for n in ap_nodes {
-            attribute_profiles.push(doc.element_text(n).unwrap_or(""));
-        }
-
-        let attr_nodes = find_child_elements(doc, node, SAML_ASSERTION_NS, "Attribute");
-        let mut attributes = Vec::with_capacity(attr_nodes.len());
-        for n in attr_nodes {
-            attributes.push(AttributeRef::from_xml(doc, n)?);
-        }
-
-        Ok(IdpSsoDescriptorRef {
-            sso_base,
-            want_authn_requests_signed,
-            single_sign_on_services,
-            name_id_mapping_services,
-            assertion_id_request_services,
-            attribute_profiles,
-            attributes,
-        })
+        deserialize_idp_sso_descriptor_ref(doc, node, MdNsIds::resolve(doc))
     }
 }
 
 // ── RequestedAttribute ─────────────────────────────────────────────────────
 
+/// Deserialize `<md:RequestedAttribute>`, delegating shared attribute parsing
+/// while reading the metadata-specific `isRequired` flag without view-cache
+/// materialization.
 fn deserialize_requested_attribute_ref<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
+    ns: MdNsIds,
 ) -> Result<RequestedAttributeRef<'a>, XmlError> {
-    // RequestedAttribute has the same attrs as Attribute plus isRequired.
-    // We reuse the Attribute deserialization pattern but on a different element name.
     let name = required_attribute(doc, node, "Name")?;
     let name_format = optional_attribute(doc, node, "NameFormat");
     let friendly_name = optional_attribute(doc, node, "FriendlyName");
     let is_required = parse_optional_bool_attr(doc, node, "isRequired")?;
 
-    let value_nodes = find_child_elements(doc, node, SAML_ASSERTION_NS, "AttributeValue");
-    let mut values = Vec::with_capacity(value_nodes.len());
-    for val_node in value_nodes {
-        use crate::core::assertion::attribute::AttributeValueRef;
-        values.push(AttributeValueRef::from_xml(doc, val_node)?);
+    let mut values = Vec::new();
+    if doc.first_content_child(node).is_some() {
+        for child in doc.children_iter(node) {
+            if matches!(
+                ns.classify(doc, child),
+                Some((MdNs::Saml, "AttributeValue"))
+            ) {
+                values.push(AttributeValueRef::from_xml(doc, child)?);
+            }
+        }
     }
 
     Ok(RequestedAttributeRef {
@@ -477,9 +679,12 @@ fn deserialize_requested_attribute_ref<'a>(
 
 // ── AttributeConsumingService ──────────────────────────────────────────────
 
+/// Deserialize `<md:AttributeConsumingService>` in a single pass over its
+/// localized names, descriptions, and requested attributes.
 fn deserialize_attribute_consuming_service_ref<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
+    ns: MdNsIds,
 ) -> Result<AttributeConsumingServiceRef<'a>, XmlError> {
     let index =
         parse_optional_u16_attr(doc, node, "index")?.ok_or_else(|| XmlError::MissingAttribute {
@@ -488,22 +693,26 @@ fn deserialize_attribute_consuming_service_ref<'a>(
         })?;
     let is_default = parse_optional_bool_attr(doc, node, "isDefault")?;
 
-    let sn_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "ServiceName");
-    let mut service_names = Vec::with_capacity(sn_nodes.len());
-    for n in sn_nodes {
-        service_names.push(deserialize_localized_name_ref(doc, n)?);
-    }
+    let mut service_names = Vec::new();
+    let mut service_descriptions = Vec::new();
+    let mut requested_attributes = Vec::new();
 
-    let sd_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "ServiceDescription");
-    let mut service_descriptions = Vec::with_capacity(sd_nodes.len());
-    for n in sd_nodes {
-        service_descriptions.push(deserialize_localized_name_ref(doc, n)?);
-    }
-
-    let ra_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "RequestedAttribute");
-    let mut requested_attributes = Vec::with_capacity(ra_nodes.len());
-    for n in ra_nodes {
-        requested_attributes.push(deserialize_requested_attribute_ref(doc, n)?);
+    for child in doc.children_iter(node) {
+        let Some((MdNs::Md, local)) = ns.classify(doc, child) else {
+            continue;
+        };
+        match local {
+            "ServiceName" => {
+                service_names.push(deserialize_localized_name_ref(doc, child)?);
+            }
+            "ServiceDescription" => {
+                service_descriptions.push(deserialize_localized_name_ref(doc, child)?);
+            }
+            "RequestedAttribute" => {
+                requested_attributes.push(deserialize_requested_attribute_ref(doc, child, ns)?);
+            }
+            _ => {}
+        }
     }
 
     Ok(AttributeConsumingServiceRef {
@@ -517,340 +726,437 @@ fn deserialize_attribute_consuming_service_ref<'a>(
 
 // ── SpSsoDescriptor ────────────────────────────────────────────────────────
 
+/// Deserialize `<md:SPSSODescriptor>` in one fused child pass covering
+/// `RoleDescriptorBase`, `SSODescriptorBase`, ACS endpoints, and
+/// `AttributeConsumingService` entries.
+fn deserialize_sp_sso_descriptor_ref<'a>(
+    doc: &'a Document<'a>,
+    node: NodeId,
+    ns: MdNsIds,
+) -> Result<SpSsoDescriptorRef<'a>, XmlError> {
+    let base = parse_role_descriptor_attrs(doc, node)?;
+    let authn_requests_signed = parse_optional_bool_attr(doc, node, "AuthnRequestsSigned")?;
+    let want_assertions_signed = parse_optional_bool_attr(doc, node, "WantAssertionsSigned")?;
+    let mut sso_base = SsoDescriptorBaseRef {
+        base,
+        artifact_resolution_services: Vec::new(),
+        single_logout_services: Vec::new(),
+        manage_name_id_services: Vec::new(),
+        name_id_formats: Vec::new(),
+    };
+    let mut assertion_consumer_services = Vec::new();
+    let mut attribute_consuming_services = Vec::new();
+
+    for child in doc.children_iter(node) {
+        let Some((MdNs::Md, local)) = ns.classify(doc, child) else {
+            continue;
+        };
+        if handle_sso_base_child(doc, child, local, ns, &mut sso_base)? {
+            continue;
+        }
+        match local {
+            "AssertionConsumerService" => {
+                assertion_consumer_services.push(deserialize_indexed_endpoint_ref(doc, child)?);
+            }
+            "AttributeConsumingService" => {
+                attribute_consuming_services
+                    .push(deserialize_attribute_consuming_service_ref(doc, child, ns)?);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(SpSsoDescriptorRef {
+        sso_base,
+        authn_requests_signed,
+        want_assertions_signed,
+        assertion_consumer_services,
+        attribute_consuming_services,
+    })
+}
+
 impl<'a> SamlDeserialize<'a> for SpSsoDescriptorRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
         verify_element(doc, node, SAML_METADATA_NS, "SPSSODescriptor")?;
-        let sso_base = deserialize_sso_descriptor_base_ref(doc, node)?;
-        let authn_requests_signed = parse_optional_bool_attr(doc, node, "AuthnRequestsSigned")?;
-        let want_assertions_signed = parse_optional_bool_attr(doc, node, "WantAssertionsSigned")?;
-
-        let acs_nodes =
-            find_child_elements(doc, node, SAML_METADATA_NS, "AssertionConsumerService");
-        let mut assertion_consumer_services = Vec::with_capacity(acs_nodes.len());
-        for n in acs_nodes {
-            assertion_consumer_services.push(deserialize_indexed_endpoint_ref(doc, n)?);
-        }
-
-        let acser_nodes =
-            find_child_elements(doc, node, SAML_METADATA_NS, "AttributeConsumingService");
-        let mut attribute_consuming_services = Vec::with_capacity(acser_nodes.len());
-        for n in acser_nodes {
-            attribute_consuming_services.push(deserialize_attribute_consuming_service_ref(doc, n)?);
-        }
-
-        Ok(SpSsoDescriptorRef {
-            sso_base,
-            authn_requests_signed,
-            want_assertions_signed,
-            assertion_consumer_services,
-            attribute_consuming_services,
-        })
+        deserialize_sp_sso_descriptor_ref(doc, node, MdNsIds::resolve(doc))
     }
 }
 
 // ── AuthnAuthorityDescriptor ───────────────────────────────────────────────
 
+/// Deserialize `<md:AuthnAuthorityDescriptor>` in one fused child pass
+/// combining base role fields with `AuthnQueryService`, `AssertionIDRequestService`,
+/// and `NameIDFormat` children.
+fn deserialize_authn_authority_descriptor_ref<'a>(
+    doc: &'a Document<'a>,
+    node: NodeId,
+    ns: MdNsIds,
+) -> Result<AuthnAuthorityDescriptorRef<'a>, XmlError> {
+    let mut base = parse_role_descriptor_attrs(doc, node)?;
+    let mut authn_query_services = Vec::new();
+    let mut assertion_id_request_services = Vec::new();
+    let mut name_id_formats = Vec::new();
+
+    for child in doc.children_iter(node) {
+        let Some((MdNs::Md, local)) = ns.classify(doc, child) else {
+            continue;
+        };
+        if handle_role_base_child(doc, child, local, ns, &mut base)? {
+            continue;
+        }
+        match local {
+            "AuthnQueryService" => authn_query_services.push(deserialize_endpoint_ref(doc, child)?),
+            "AssertionIDRequestService" => {
+                assertion_id_request_services.push(deserialize_endpoint_ref(doc, child)?);
+            }
+            "NameIDFormat" => name_id_formats.push(doc.element_text(child).unwrap_or("")),
+            _ => {}
+        }
+    }
+
+    Ok(AuthnAuthorityDescriptorRef {
+        base,
+        authn_query_services,
+        assertion_id_request_services,
+        name_id_formats,
+    })
+}
+
 impl<'a> SamlDeserialize<'a> for AuthnAuthorityDescriptorRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
         verify_element(doc, node, SAML_METADATA_NS, "AuthnAuthorityDescriptor")?;
-        let base = deserialize_role_descriptor_base_ref(doc, node)?;
-
-        let aqs_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "AuthnQueryService");
-        let mut authn_query_services = Vec::with_capacity(aqs_nodes.len());
-        for n in aqs_nodes {
-            authn_query_services.push(deserialize_endpoint_ref(doc, n)?);
-        }
-
-        let aidrs_nodes =
-            find_child_elements(doc, node, SAML_METADATA_NS, "AssertionIDRequestService");
-        let mut assertion_id_request_services = Vec::with_capacity(aidrs_nodes.len());
-        for n in aidrs_nodes {
-            assertion_id_request_services.push(deserialize_endpoint_ref(doc, n)?);
-        }
-
-        let nid_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "NameIDFormat");
-        let mut name_id_formats = Vec::with_capacity(nid_nodes.len());
-        for n in nid_nodes {
-            name_id_formats.push(doc.element_text(n).unwrap_or(""));
-        }
-
-        Ok(AuthnAuthorityDescriptorRef {
-            base,
-            authn_query_services,
-            assertion_id_request_services,
-            name_id_formats,
-        })
+        deserialize_authn_authority_descriptor_ref(doc, node, MdNsIds::resolve(doc))
     }
 }
 
 // ── PdpDescriptor ──────────────────────────────────────────────────────────
 
+/// Deserialize `<md:PDPDescriptor>` in one fused child pass combining base
+/// role fields with `AuthzService`, `AssertionIDRequestService`, and
+/// `NameIDFormat` children.
+fn deserialize_pdp_descriptor_ref<'a>(
+    doc: &'a Document<'a>,
+    node: NodeId,
+    ns: MdNsIds,
+) -> Result<PdpDescriptorRef<'a>, XmlError> {
+    let mut base = parse_role_descriptor_attrs(doc, node)?;
+    let mut authz_services = Vec::new();
+    let mut assertion_id_request_services = Vec::new();
+    let mut name_id_formats = Vec::new();
+
+    for child in doc.children_iter(node) {
+        let Some((MdNs::Md, local)) = ns.classify(doc, child) else {
+            continue;
+        };
+        if handle_role_base_child(doc, child, local, ns, &mut base)? {
+            continue;
+        }
+        match local {
+            "AuthzService" => authz_services.push(deserialize_endpoint_ref(doc, child)?),
+            "AssertionIDRequestService" => {
+                assertion_id_request_services.push(deserialize_endpoint_ref(doc, child)?);
+            }
+            "NameIDFormat" => name_id_formats.push(doc.element_text(child).unwrap_or("")),
+            _ => {}
+        }
+    }
+
+    Ok(PdpDescriptorRef {
+        base,
+        authz_services,
+        assertion_id_request_services,
+        name_id_formats,
+    })
+}
+
 impl<'a> SamlDeserialize<'a> for PdpDescriptorRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
         verify_element(doc, node, SAML_METADATA_NS, "PDPDescriptor")?;
-        let base = deserialize_role_descriptor_base_ref(doc, node)?;
-
-        let az_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "AuthzService");
-        let mut authz_services = Vec::with_capacity(az_nodes.len());
-        for n in az_nodes {
-            authz_services.push(deserialize_endpoint_ref(doc, n)?);
-        }
-
-        let aidrs_nodes =
-            find_child_elements(doc, node, SAML_METADATA_NS, "AssertionIDRequestService");
-        let mut assertion_id_request_services = Vec::with_capacity(aidrs_nodes.len());
-        for n in aidrs_nodes {
-            assertion_id_request_services.push(deserialize_endpoint_ref(doc, n)?);
-        }
-
-        let nid_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "NameIDFormat");
-        let mut name_id_formats = Vec::with_capacity(nid_nodes.len());
-        for n in nid_nodes {
-            name_id_formats.push(doc.element_text(n).unwrap_or(""));
-        }
-
-        Ok(PdpDescriptorRef {
-            base,
-            authz_services,
-            assertion_id_request_services,
-            name_id_formats,
-        })
+        deserialize_pdp_descriptor_ref(doc, node, MdNsIds::resolve(doc))
     }
 }
 
 // ── AttributeAuthorityDescriptor ───────────────────────────────────────────
 
+/// Deserialize `<md:AttributeAuthorityDescriptor>` in one fused child pass
+/// combining base role fields with `AttributeService`,
+/// `AssertionIDRequestService`, `NameIDFormat`, `AttributeProfile`, and
+/// `Attribute` children.
+fn deserialize_attribute_authority_descriptor_ref<'a>(
+    doc: &'a Document<'a>,
+    node: NodeId,
+    ns: MdNsIds,
+) -> Result<AttributeAuthorityDescriptorRef<'a>, XmlError> {
+    let mut base = parse_role_descriptor_attrs(doc, node)?;
+    let mut attribute_services = Vec::new();
+    let mut assertion_id_request_services = Vec::new();
+    let mut name_id_formats = Vec::new();
+    let mut attribute_profiles = Vec::new();
+    let mut attributes = Vec::new();
+
+    for child in doc.children_iter(node) {
+        let Some((cns, local)) = ns.classify(doc, child) else {
+            continue;
+        };
+        match cns {
+            MdNs::Md => {
+                if handle_role_base_child(doc, child, local, ns, &mut base)? {
+                    continue;
+                }
+                match local {
+                    "AttributeService" => {
+                        attribute_services.push(deserialize_endpoint_ref(doc, child)?);
+                    }
+                    "AssertionIDRequestService" => {
+                        assertion_id_request_services.push(deserialize_endpoint_ref(doc, child)?);
+                    }
+                    "NameIDFormat" => name_id_formats.push(doc.element_text(child).unwrap_or("")),
+                    "AttributeProfile" => {
+                        attribute_profiles.push(doc.element_text(child).unwrap_or(""));
+                    }
+                    _ => {}
+                }
+            }
+            MdNs::Saml if local == "Attribute" => {
+                attributes.push(AttributeRef::from_xml(doc, child)?);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(AttributeAuthorityDescriptorRef {
+        base,
+        attribute_services,
+        assertion_id_request_services,
+        name_id_formats,
+        attribute_profiles,
+        attributes,
+    })
+}
+
 impl<'a> SamlDeserialize<'a> for AttributeAuthorityDescriptorRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
         verify_element(doc, node, SAML_METADATA_NS, "AttributeAuthorityDescriptor")?;
-        let base = deserialize_role_descriptor_base_ref(doc, node)?;
-
-        let as_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "AttributeService");
-        let mut attribute_services = Vec::with_capacity(as_nodes.len());
-        for n in as_nodes {
-            attribute_services.push(deserialize_endpoint_ref(doc, n)?);
-        }
-
-        let aidrs_nodes =
-            find_child_elements(doc, node, SAML_METADATA_NS, "AssertionIDRequestService");
-        let mut assertion_id_request_services = Vec::with_capacity(aidrs_nodes.len());
-        for n in aidrs_nodes {
-            assertion_id_request_services.push(deserialize_endpoint_ref(doc, n)?);
-        }
-
-        let nid_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "NameIDFormat");
-        let mut name_id_formats = Vec::with_capacity(nid_nodes.len());
-        for n in nid_nodes {
-            name_id_formats.push(doc.element_text(n).unwrap_or(""));
-        }
-
-        let ap_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "AttributeProfile");
-        let mut attribute_profiles = Vec::with_capacity(ap_nodes.len());
-        for n in ap_nodes {
-            attribute_profiles.push(doc.element_text(n).unwrap_or(""));
-        }
-
-        let attr_nodes = find_child_elements(doc, node, SAML_ASSERTION_NS, "Attribute");
-        let mut attributes = Vec::with_capacity(attr_nodes.len());
-        for n in attr_nodes {
-            attributes.push(AttributeRef::from_xml(doc, n)?);
-        }
-
-        Ok(AttributeAuthorityDescriptorRef {
-            base,
-            attribute_services,
-            assertion_id_request_services,
-            name_id_formats,
-            attribute_profiles,
-            attributes,
-        })
+        deserialize_attribute_authority_descriptor_ref(doc, node, MdNsIds::resolve(doc))
     }
 }
 
 // ── AffiliationDescriptor ──────────────────────────────────────────────────
 
+/// Deserialize `<md:AffiliationDescriptor>` in a single pass over its
+/// `AffiliateMember` and `KeyDescriptor` children.
+fn deserialize_affiliation_descriptor_ref<'a>(
+    doc: &'a Document<'a>,
+    node: NodeId,
+    ns: MdNsIds,
+) -> Result<AffiliationDescriptorRef<'a>, XmlError> {
+    let affiliation_owner_id = required_attribute(doc, node, "affiliationOwnerID")?;
+    let id = optional_attribute(doc, node, "ID");
+    let valid_until = parse_optional_datetime_attr(doc, node, "validUntil")?;
+    let cache_duration = optional_attribute(doc, node, "cacheDuration");
+
+    let mut has_signature = false;
+    let mut extensions = None;
+    let mut affiliate_members = Vec::new();
+    let mut key_descriptors = Vec::new();
+
+    for child in doc.children_iter(node) {
+        let Some((cns, local)) = ns.classify(doc, child) else {
+            continue;
+        };
+        match (cns, local) {
+            (MdNs::Dsig, "Signature") => has_signature = true,
+            (MdNs::Md, "Extensions") if extensions.is_none() => {
+                extensions = Some(deserialize_extensions_ref(doc, child)?);
+            }
+            (MdNs::Md, "AffiliateMember") => {
+                affiliate_members.push(doc.element_text(child).unwrap_or(""));
+            }
+            (MdNs::Md, "KeyDescriptor") => {
+                key_descriptors.push(deserialize_key_descriptor_ref(doc, child, ns)?);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(AffiliationDescriptorRef {
+        affiliation_owner_id,
+        id,
+        valid_until,
+        cache_duration,
+        has_signature,
+        extensions,
+        affiliate_members,
+        key_descriptors,
+    })
+}
+
 impl<'a> SamlDeserialize<'a> for AffiliationDescriptorRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
         verify_element(doc, node, SAML_METADATA_NS, "AffiliationDescriptor")?;
-        let affiliation_owner_id = required_attribute(doc, node, "affiliationOwnerID")?;
-        let id = optional_attribute(doc, node, "ID");
-        let valid_until = parse_optional_datetime_attr(doc, node, "validUntil")?;
-        let cache_duration = optional_attribute(doc, node, "cacheDuration");
-        let has_signature = find_child_element(doc, node, XMLDSIG_NS, "Signature").is_some();
-
-        let extensions = find_child_element(doc, node, SAML_METADATA_NS, "Extensions")
-            .map(|n| deserialize_extensions_ref(doc, n))
-            .transpose()?;
-
-        let member_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "AffiliateMember");
-        let mut affiliate_members = Vec::with_capacity(member_nodes.len());
-        for n in member_nodes {
-            affiliate_members.push(doc.element_text(n).unwrap_or(""));
-        }
-
-        let kd_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "KeyDescriptor");
-        let mut key_descriptors = Vec::with_capacity(kd_nodes.len());
-        for n in kd_nodes {
-            key_descriptors.push(deserialize_key_descriptor_ref(doc, n)?);
-        }
-
-        Ok(AffiliationDescriptorRef {
-            affiliation_owner_id,
-            id,
-            valid_until,
-            cache_duration,
-            has_signature,
-            extensions,
-            affiliate_members,
-            key_descriptors,
-        })
+        deserialize_affiliation_descriptor_ref(doc, node, MdNsIds::resolve(doc))
     }
 }
 
 // ── EntityDescriptor ───────────────────────────────────────────────────────
 
+/// Deserialize `<md:EntityDescriptor>` in a single child pass using
+/// pre-resolved `MdNsIds`.
+///
+/// Why this is a dedicated internal helper taking `MdNsIds`: when called from
+/// `EntitiesDescriptorRef` over a 10,000-entity federation aggregate (eduGAIN),
+/// passing the already-resolved 12-bit namespace IDs avoids re-resolving four
+/// namespace URIs for every entity.
+fn deserialize_entity_descriptor_ref<'a>(
+    doc: &'a Document<'a>,
+    node: NodeId,
+    ns: MdNsIds,
+) -> Result<EntityDescriptorRef<'a>, XmlError> {
+    let entity_id = required_attribute(doc, node, "entityID")?;
+    let id = optional_attribute(doc, node, "ID");
+    let valid_until = parse_optional_datetime_attr(doc, node, "validUntil")?;
+    let cache_duration = optional_attribute(doc, node, "cacheDuration");
+
+    let mut has_signature = false;
+    let mut extensions = None;
+    let mut affiliation = None;
+    let mut idp_sso = Vec::new();
+    let mut sp_sso = Vec::new();
+    let mut authn_authority = Vec::new();
+    let mut attr_authority = Vec::new();
+    let mut pdp = Vec::new();
+    let mut organization = None;
+    let mut contact_persons = Vec::new();
+    let mut additional_metadata_locations = Vec::new();
+
+    for child in doc.children_iter(node) {
+        let Some((cns, local)) = ns.classify(doc, child) else {
+            continue;
+        };
+        match (cns, local) {
+            (MdNs::Dsig, "Signature") => has_signature = true,
+            (MdNs::Md, "Extensions") if extensions.is_none() => {
+                extensions = Some(deserialize_extensions_ref(doc, child)?);
+            }
+            (MdNs::Md, "AffiliationDescriptor") if affiliation.is_none() => {
+                affiliation = Some(deserialize_affiliation_descriptor_ref(doc, child, ns)?);
+            }
+            (MdNs::Md, "IDPSSODescriptor") if affiliation.is_none() => {
+                idp_sso.push(deserialize_idp_sso_descriptor_ref(doc, child, ns)?);
+            }
+            (MdNs::Md, "SPSSODescriptor") if affiliation.is_none() => {
+                sp_sso.push(deserialize_sp_sso_descriptor_ref(doc, child, ns)?);
+            }
+            (MdNs::Md, "AuthnAuthorityDescriptor") if affiliation.is_none() => {
+                authn_authority.push(deserialize_authn_authority_descriptor_ref(doc, child, ns)?);
+            }
+            (MdNs::Md, "AttributeAuthorityDescriptor") if affiliation.is_none() => {
+                attr_authority.push(deserialize_attribute_authority_descriptor_ref(
+                    doc, child, ns,
+                )?);
+            }
+            (MdNs::Md, "PDPDescriptor") if affiliation.is_none() => {
+                pdp.push(deserialize_pdp_descriptor_ref(doc, child, ns)?);
+            }
+            (MdNs::Md, "Organization") if organization.is_none() => {
+                organization = Some(deserialize_organization_ref(doc, child, ns)?);
+            }
+            (MdNs::Md, "ContactPerson") => {
+                contact_persons.push(deserialize_contact_person_ref(doc, child, ns)?);
+            }
+            (MdNs::Md, "AdditionalMetadataLocation") => {
+                additional_metadata_locations
+                    .push(deserialize_additional_metadata_location_ref(doc, child)?);
+            }
+            _ => {}
+        }
+    }
+
+    let roles = match affiliation {
+        Some(aff) => EntityRolesRef::Affiliation(aff),
+        None => EntityRolesRef::Roles {
+            idp_sso,
+            sp_sso,
+            authn_authority,
+            attr_authority,
+            pdp,
+        },
+    };
+
+    Ok(EntityDescriptorRef {
+        entity_id,
+        id,
+        valid_until,
+        cache_duration,
+        has_signature,
+        extensions,
+        roles,
+        organization,
+        contact_persons,
+        additional_metadata_locations,
+    })
+}
+
 impl<'a> SamlDeserialize<'a> for EntityDescriptorRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
         verify_element(doc, node, SAML_METADATA_NS, "EntityDescriptor")?;
-        let entity_id = required_attribute(doc, node, "entityID")?;
-        let id = optional_attribute(doc, node, "ID");
-        let valid_until = parse_optional_datetime_attr(doc, node, "validUntil")?;
-        let cache_duration = optional_attribute(doc, node, "cacheDuration");
-        let has_signature = find_child_element(doc, node, XMLDSIG_NS, "Signature").is_some();
-
-        let extensions = find_child_element(doc, node, SAML_METADATA_NS, "Extensions")
-            .map(|n| deserialize_extensions_ref(doc, n))
-            .transpose()?;
-
-        // Determine: roles or affiliation?
-        let affiliation_node =
-            find_child_element(doc, node, SAML_METADATA_NS, "AffiliationDescriptor");
-
-        let roles = if let Some(aff_node) = affiliation_node {
-            EntityRolesRef::Affiliation(AffiliationDescriptorRef::from_xml(doc, aff_node)?)
-        } else {
-            // Collect role descriptors
-            let idp_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "IDPSSODescriptor");
-            let mut idp_sso = Vec::with_capacity(idp_nodes.len());
-            for n in idp_nodes {
-                idp_sso.push(IdpSsoDescriptorRef::from_xml(doc, n)?);
-            }
-
-            let sp_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "SPSSODescriptor");
-            let mut sp_sso = Vec::with_capacity(sp_nodes.len());
-            for n in sp_nodes {
-                sp_sso.push(SpSsoDescriptorRef::from_xml(doc, n)?);
-            }
-
-            let aa_nodes =
-                find_child_elements(doc, node, SAML_METADATA_NS, "AuthnAuthorityDescriptor");
-            let mut authn_authority = Vec::with_capacity(aa_nodes.len());
-            for n in aa_nodes {
-                authn_authority.push(AuthnAuthorityDescriptorRef::from_xml(doc, n)?);
-            }
-
-            let attr_auth_nodes =
-                find_child_elements(doc, node, SAML_METADATA_NS, "AttributeAuthorityDescriptor");
-            let mut attr_authority = Vec::with_capacity(attr_auth_nodes.len());
-            for n in attr_auth_nodes {
-                attr_authority.push(AttributeAuthorityDescriptorRef::from_xml(doc, n)?);
-            }
-
-            let pdp_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "PDPDescriptor");
-            let mut pdp = Vec::with_capacity(pdp_nodes.len());
-            for n in pdp_nodes {
-                pdp.push(PdpDescriptorRef::from_xml(doc, n)?);
-            }
-
-            EntityRolesRef::Roles {
-                idp_sso,
-                sp_sso,
-                authn_authority,
-                attr_authority,
-                pdp,
-            }
-        };
-
-        let organization = find_child_element(doc, node, SAML_METADATA_NS, "Organization")
-            .map(|n| deserialize_organization_ref(doc, n))
-            .transpose()?;
-
-        let cp_nodes = find_child_elements(doc, node, SAML_METADATA_NS, "ContactPerson");
-        let mut contact_persons = Vec::with_capacity(cp_nodes.len());
-        for n in cp_nodes {
-            contact_persons.push(deserialize_contact_person_ref(doc, n)?);
-        }
-
-        let aml_nodes =
-            find_child_elements(doc, node, SAML_METADATA_NS, "AdditionalMetadataLocation");
-        let mut additional_metadata_locations = Vec::with_capacity(aml_nodes.len());
-        for n in aml_nodes {
-            additional_metadata_locations
-                .push(deserialize_additional_metadata_location_ref(doc, n)?);
-        }
-
-        Ok(EntityDescriptorRef {
-            entity_id,
-            id,
-            valid_until,
-            cache_duration,
-            has_signature,
-            extensions,
-            roles,
-            organization,
-            contact_persons,
-            additional_metadata_locations,
-        })
+        deserialize_entity_descriptor_ref(doc, node, MdNsIds::resolve(doc))
     }
 }
 
 // ── EntitiesDescriptor ─────────────────────────────────────────────────────
 
+/// Deserialize `<md:EntitiesDescriptor>` recursively while propagating the
+/// root document's pre-resolved `MdNsIds` to all nested aggregates and entities.
+fn deserialize_entities_descriptor_ref<'a>(
+    doc: &'a Document<'a>,
+    node: NodeId,
+    ns: MdNsIds,
+) -> Result<EntitiesDescriptorRef<'a>, XmlError> {
+    let id = optional_attribute(doc, node, "ID");
+    let valid_until = parse_optional_datetime_attr(doc, node, "validUntil")?;
+    let cache_duration = optional_attribute(doc, node, "cacheDuration");
+    let name = optional_attribute(doc, node, "Name");
+
+    let mut has_signature = false;
+    let mut extensions = None;
+    let mut children = Vec::new();
+
+    for child in doc.children_iter(node) {
+        let Some((cns, local)) = ns.classify(doc, child) else {
+            continue;
+        };
+        match (cns, local) {
+            (MdNs::Dsig, "Signature") => has_signature = true,
+            (MdNs::Md, "Extensions") if extensions.is_none() => {
+                extensions = Some(deserialize_extensions_ref(doc, child)?);
+            }
+            (MdNs::Md, "EntityDescriptor") => {
+                let ed = deserialize_entity_descriptor_ref(doc, child, ns)?;
+                children.push(MetadataChildRef::Entity(Box::new(ed)));
+            }
+            (MdNs::Md, "EntitiesDescriptor") => {
+                let es = deserialize_entities_descriptor_ref(doc, child, ns)?;
+                children.push(MetadataChildRef::Entities(es));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(EntitiesDescriptorRef {
+        id,
+        valid_until,
+        cache_duration,
+        name,
+        has_signature,
+        extensions,
+        children,
+    })
+}
+
 impl<'a> SamlDeserialize<'a> for EntitiesDescriptorRef<'a> {
     fn from_xml(doc: &'a Document<'a>, node: NodeId) -> Result<Self, XmlError> {
         verify_element(doc, node, SAML_METADATA_NS, "EntitiesDescriptor")?;
-        let id = optional_attribute(doc, node, "ID");
-        let valid_until = parse_optional_datetime_attr(doc, node, "validUntil")?;
-        let cache_duration = optional_attribute(doc, node, "cacheDuration");
-        let name = optional_attribute(doc, node, "Name");
-        let has_signature = find_child_element(doc, node, XMLDSIG_NS, "Signature").is_some();
-
-        let extensions = find_child_element(doc, node, SAML_METADATA_NS, "Extensions")
-            .map(|n| deserialize_extensions_ref(doc, n))
-            .transpose()?;
-
-        // Children: EntityDescriptor or EntitiesDescriptor
-        let mut children = Vec::new();
-        for child in doc.children_iter(node) {
-            if let Some(elem) = doc.element(child) {
-                if !elem.matches_name_ns(SAML_METADATA_NS, "EntityDescriptor")
-                    && !elem.matches_name_ns(SAML_METADATA_NS, "EntitiesDescriptor")
-                {
-                    continue;
-                }
-                let local = elem.name.local_name.as_ref();
-                match local {
-                    "EntityDescriptor" => {
-                        let ed = EntityDescriptorRef::from_xml(doc, child)?;
-                        children.push(MetadataChildRef::Entity(Box::new(ed)));
-                    }
-                    "EntitiesDescriptor" => {
-                        let es = EntitiesDescriptorRef::from_xml(doc, child)?;
-                        children.push(MetadataChildRef::Entities(es));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        Ok(EntitiesDescriptorRef {
-            id,
-            valid_until,
-            cache_duration,
-            name,
-            has_signature,
-            extensions,
-            children,
-        })
+        deserialize_entities_descriptor_ref(doc, node, MdNsIds::resolve(doc))
     }
 }

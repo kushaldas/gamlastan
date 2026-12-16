@@ -25,7 +25,14 @@ const CASES: &[(&str, usize, bool, bool)] = &[
     ("medium-assertion", 32, true, false),
     ("large-both", 256, true, true),
 ];
-const PHASES: &[&str] = &["parse", "extract", "verify", "verify-all", "pipeline"];
+const PHASES: &[&str] = &[
+    "parse",
+    "extract",
+    "verify",
+    "verify-all",
+    "pipeline",
+    "pipeline-reuse",
+];
 
 /// Certificate loading and verifier preparation are outside warm-operation timing.
 fn verifier() -> Result<SamlVerifier> {
@@ -134,8 +141,23 @@ fn operation(phase: &str, xml: &str, verifier: &SamlVerifier) -> Result<()> {
             operation("verify-all", xml, verifier)?;
             operation("extract", xml, verifier)?;
         }
+        "pipeline-reuse" => {
+            // Single-parse pipeline matching `gamlastan-actix::sp_acs`: parse
+            // once with `parse_secure`, verify every signature against the
+            // parsed compact DOM, and extract `ResponseRef` from the same tree.
+            let doc = parse_secure(black_box(xml))?;
+            let results = verifier.verify_all_enveloped_document(&doc)?;
+            if results.is_empty() || results.iter().any(|result| !result.is_valid()) {
+                return Err("signatures did not validate".into());
+            }
+            black_box(results);
+            black_box(parse_saml::<ResponseRef<'_>>(&doc)?);
+        }
         _ => {
-            return Err("unknown phase; use parse, extract, verify, verify-all or pipeline".into())
+            return Err(
+                "unknown phase; use parse, extract, verify, verify-all, pipeline or pipeline-reuse"
+                    .into(),
+            )
         }
     }
     Ok(())

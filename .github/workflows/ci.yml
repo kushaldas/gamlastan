@@ -57,7 +57,10 @@ jobs:
         run: cargo test --workspace --verbose
 
       - name: SAML benchmark smoke checks
-        run: cargo test -p gamlastan --bench saml_pipeline --locked -- --self-test
+        run: |
+          cargo test -p gamlastan --bench saml_pipeline --locked -- --self-test
+          cargo test -p gamlastan --bench saml_ops --locked -- --self-test
+          cargo test -p gamlastan-mdq --bench mdq_cache --locked -- --self-test
 
   # The workspace `rust-version` is a promise to users, and only a build on that
   # exact toolchain proves it. The main job above uses stable, so this one reads

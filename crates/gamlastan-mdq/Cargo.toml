@@ -22,3 +22,7 @@ log = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+
+[[bench]]
+name = "mdq_cache"
+harness = false

@@ -22,16 +22,17 @@ pub trait SamlSerialize {
 
     /// Convenience method: serialize to a complete XML string.
     ///
-    /// Writes the XML declaration followed by the serialized element.
+    /// Pre-allocates 2 KiB in the writer buffer so typical SAML protocol
+    /// messages (AuthnRequest, small Response) avoid initial doubling reallocs.
     fn to_xml_string(&self) -> Result<String, XmlError> {
-        let mut writer = XmlWriter::new();
+        let mut writer = XmlWriter::with_capacity(2048);
         self.to_xml(&mut writer)?;
         Ok(writer.into_string())
     }
 
     /// Convenience method: serialize to XML with the XML declaration header.
     fn to_xml_document(&self) -> Result<String, XmlError> {
-        let mut writer = XmlWriter::new();
+        let mut writer = XmlWriter::with_capacity(2048);
         writer.write_declaration();
         self.to_xml(&mut writer)?;
         Ok(writer.into_string())

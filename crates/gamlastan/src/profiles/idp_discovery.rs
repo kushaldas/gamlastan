@@ -269,8 +269,8 @@ fn collect_discovery_responses(
     out: &mut Vec<DiscoveryResponseEndpoint>,
 ) {
     for child in doc.children_iter(node) {
-        if let Some(elem) = doc.element(child) {
-            if elem.matches_name_ns(IDPDISC_NS, "DiscoveryResponse") {
+        if let Some((ns, _, local)) = doc.element_qname_parts(child) {
+            if ns == Some(IDPDISC_NS) && local == "DiscoveryResponse" {
                 // `index` is required on IndexedEndpoint. Skip endpoints with
                 // a missing or unparseable index instead of defaulting to 0,
                 // which could promote malformed metadata to the lowest-index

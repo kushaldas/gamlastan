@@ -11,6 +11,7 @@
 // E76: For nested elements, smaller value takes precedence.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -99,9 +100,15 @@ pub trait MetadataStore {
 }
 
 /// In-memory metadata cache.
+///
+/// Entries are stored behind [`Arc`] so callers that only read cached
+/// metadata (such as [`get_shared`](Self::get_shared) and MDQ warm hits) can
+/// clone a reference-counted handle in O(1) instead of deep-cloning the entire
+/// [`EntityDescriptor`] tree (endpoints, certificates, and extensions) on every
+/// lookup.
 #[derive(Debug, Default)]
 pub struct MetadataCache {
-    entries: HashMap<String, CachedMetadata>,
+    entries: HashMap<String, Arc<CachedMetadata>>,
 }
 
 impl MetadataCache {
@@ -122,6 +129,25 @@ impl MetadataCache {
         self.entries.is_empty()
     }
 
+    /// Return a shared [`Arc`] handle to cached metadata for `entity_id`
+    /// without cloning the underlying [`EntityDescriptor`].
+    ///
+    /// Prefer this over cloning the `&CachedMetadata` returned by
+    /// [`MetadataStore::get`] on hot read paths so lookup cost stays O(1)
+    /// regardless of how many endpoints or certificates the entity carries.
+    pub fn get_shared(&self, entity_id: &str) -> Option<Arc<CachedMetadata>> {
+        self.entries.get(entity_id).map(Arc::clone)
+    }
+
+    /// Store a pre-wrapped shared metadata snapshot for `entity_id`.
+    ///
+    /// Allows callers that already hold an `Arc<CachedMetadata>` (for example
+    /// to return one handle to the requester while caching another) to insert
+    /// without allocating a second copy.
+    pub fn put_shared(&mut self, entity_id: String, metadata: Arc<CachedMetadata>) {
+        self.entries.insert(entity_id, metadata);
+    }
+
     /// Store an entry while enforcing a hard `capacity` at time `now`.
     ///
     /// Expired entries are removed first; if the cache is still full, the entry
@@ -131,6 +157,23 @@ impl MetadataCache {
         &mut self,
         entity_id: String,
         metadata: CachedMetadata,
+        capacity: usize,
+        now: Timestamp,
+    ) {
+        self.put_bounded_shared(entity_id, Arc::new(metadata), capacity, now);
+    }
+
+    /// Store a shared [`Arc<CachedMetadata>`] snapshot while enforcing a hard
+    /// `capacity` at time `now`.
+    ///
+    /// Follows the exact same expiration and oldest-fetch eviction rules as
+    /// [`put_bounded`](Self::put_bounded), while avoiding an extra clone when
+    /// the caller also needs an `Arc<CachedMetadata>` handle for the current
+    /// request.
+    pub fn put_bounded_shared(
+        &mut self,
+        entity_id: String,
+        metadata: Arc<CachedMetadata>,
         capacity: usize,
         now: Timestamp,
     ) {
@@ -154,15 +197,17 @@ impl MetadataCache {
 
 impl MetadataStore for MetadataCache {
     fn get(&self, entity_id: &str) -> Option<&CachedMetadata> {
-        self.entries.get(entity_id)
+        self.entries.get(entity_id).map(Arc::as_ref)
     }
 
     fn put(&mut self, entity_id: String, metadata: CachedMetadata) {
-        self.entries.insert(entity_id, metadata);
+        self.entries.insert(entity_id, Arc::new(metadata));
     }
 
     fn remove(&mut self, entity_id: &str) -> Option<CachedMetadata> {
-        self.entries.remove(entity_id)
+        // Unwrap in-place when no external `Arc` reader still holds this
+        // snapshot; otherwise clone so existing shared readers remain valid.
+        self.entries.remove(entity_id).map(Arc::unwrap_or_clone)
     }
 
     fn purge_expired(&mut self, now: Timestamp) {
@@ -335,5 +380,40 @@ mod tests {
         assert_eq!(cache.len(), 1);
         assert!(cache.get("valid").is_some());
         assert!(cache.get("expired").is_none());
+    }
+
+    /// Verify that `get_shared` and `put_bounded_shared` return the exact same
+    /// `Arc<CachedMetadata>` allocation across warm hits (zero deep-cloning of
+    /// `EntityDescriptor`), and that `MetadataStore::remove` remains safe when
+    /// an external reader still holds an earlier shared snapshot.
+    #[test]
+    fn shared_accessors_reuse_arc_without_cloning_descriptor() {
+        let now = utc_ts(2025, 6, 1, 0, 0, 0);
+        let mut cache = MetadataCache::new();
+        let entry = Arc::new(CachedMetadata::new(
+            dummy_entity("https://idp.example.com"),
+            now,
+            Some(Duration::from_secs(3600)),
+            None,
+        ));
+        cache.put_bounded_shared(
+            "https://idp.example.com".to_string(),
+            Arc::clone(&entry),
+            4,
+            now,
+        );
+
+        // Pointer equality proves warm lookups increment the Arc refcount
+        // rather than cloning the descriptor tree.
+        let first = cache.get_shared("https://idp.example.com").unwrap();
+        let second = cache.get_shared("https://idp.example.com").unwrap();
+        assert!(Arc::ptr_eq(&entry, &first));
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Removing while an external Arc exists must clone-on-unwrap for the
+        // remover so in-flight readers holding `first` stay valid.
+        let removed = cache.remove("https://idp.example.com").unwrap();
+        assert_eq!(removed.metadata.entity_id, "https://idp.example.com");
+        assert_eq!(first.metadata.entity_id, "https://idp.example.com");
     }
 }
