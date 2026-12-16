@@ -1,7 +1,11 @@
 // gamlastan crypto verifier - SAML signature verification wrapping bergshamra::dsig.
 
+use bergshamra_c14n::stream::inspect_enveloped_signature;
 use bergshamra_dsig::{
-    verify::{verify_all_document_with_source, verify_document_with_source},
+    verify::{
+        verify as verify_streaming, verify_all_document, verify_all_document_with_source,
+        verify_document, verify_document_with_source,
+    },
     DsigContext, VerifyResult,
 };
 use bergshamra_keys::{KeyUsage, KeysManager};
@@ -9,24 +13,42 @@ use bergshamra_keys::{KeyUsage, KeysManager};
 use crate::crypto::config::AlgorithmPolicy;
 use crate::crypto::error::CryptoError;
 use crate::crypto::transform_policy::TransformPolicy;
-use crate::xml::uppsala::{Document, NodeId};
+use crate::xml::uppsala::{Document, NodeId, NodeKindTag};
 
+/// Minimum HMAC output length in bits enforced by default (CVE-2009-0217).
 const DEFAULT_HMAC_MIN_OUT_LEN_BITS: usize = 160;
+/// XML Digital Signature namespace URI (`http://www.w3.org/2000/09/xmldsig#`).
 const XMLDSIG_NS: &str = "http://www.w3.org/2000/09/xmldsig#";
+/// Default ID attribute names recognized by `bergshamra-dsig` during streaming
+/// enveloped-signature inspection.
+const STREAM_ID_ATTRS: &[&str] = &["Id", "ID", "id", "AssertionID"];
+/// Maximum root namespace declarations copied onto the synthetic wrapper when
+/// validating a root-level `<ds:Signature>` fragment in streaming mode. Beyond
+/// this bound we fall back to the full DOM path to avoid wide-tag wrapper cost.
+const MAX_STREAM_WRAPPER_NS: usize = 64;
 
+/// Controls whether policy checks inspect only the first `<ds:Signature>` in
+/// document order (`verify_enveloped`) or every `<ds:Signature>` (`verify_all_enveloped`).
 #[derive(Clone, Copy)]
 enum SignatureSelection {
     First,
     All,
 }
 
+/// Zero-materialization check for whether `node` is `<ds:{local_name}>`.
+///
+/// Uses `doc.element_qname_parts` rather than `doc.element` so verification
+/// guards never materialize `uppsala`'s lazy `view_cache` (`NodeData` +
+/// `Vec<Attribute>`).
+#[inline]
 fn is_dsig_element(doc: &Document<'_>, node: NodeId, local_name: &str) -> bool {
-    doc.element(node).is_some_and(|element| {
-        element.name.local_name == local_name
-            && element.name.namespace_uri.as_deref() == Some(XMLDSIG_NS)
-    })
+    doc.element_qname_parts(node)
+        .is_some_and(|(ns, _, local)| local == local_name && ns == Some(XMLDSIG_NS))
 }
 
+/// Return the sole direct `<ds:{local_name}>` child of `parent`, failing closed
+/// if zero or multiple children match (preventing ambiguous/smuggled policy
+/// nodes from bypassing pre-crypto checks).
 fn exactly_one_direct_dsig_child(
     doc: &Document<'_>,
     parent: NodeId,
@@ -48,18 +70,19 @@ fn exactly_one_direct_dsig_child(
     Ok(first)
 }
 
+/// Read the required `Algorithm` attribute from a DSig element without
+/// materializing `uppsala`'s view cache.
+#[inline]
 fn algorithm_attribute<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
     element_name: &str,
 ) -> Result<&'a str, CryptoError> {
-    doc.element(node)
-        .and_then(|element| element.get_attribute("Algorithm"))
-        .ok_or_else(|| {
-            CryptoError::VerificationFailed(format!(
-                "ds:{element_name} is missing its Algorithm attribute"
-            ))
-        })
+    doc.get_attribute(node, "Algorithm").ok_or_else(|| {
+        CryptoError::VerificationFailed(format!(
+            "ds:{element_name} is missing its Algorithm attribute"
+        ))
+    })
 }
 
 /// Enforce the SAML pure-signature profile before invoking the PQ backend.
@@ -73,12 +96,15 @@ pub(crate) fn validate_pq_parameters(
     if !bergshamra_crypto::sign::is_pq_algorithm(uri) {
         return Ok(());
     }
-    if doc.element(method).is_some_and(|element| {
-        element.attributes.len() != 1
-            || element.attributes.iter().any(|attribute| {
-                attribute.name.local_name != "Algorithm" || attribute.name.namespace_uri.is_some()
-            })
-    }) {
+    let mut attr_count = 0usize;
+    let mut bad_attr = false;
+    doc.for_each_attribute(method, |ns, local, _| {
+        attr_count += 1;
+        if local != "Algorithm" || ns.is_some() {
+            bad_attr = true;
+        }
+    });
+    if attr_count != 1 || bad_attr {
         return Err(CryptoError::VerificationFailed(
             "Unsupported PQ SignatureMethod attributes".into(),
         ));
@@ -90,12 +116,14 @@ pub(crate) fn validate_pq_parameters(
     };
     let mut seen = false;
     for child in doc.children_iter(method) {
-        if let Some(element) = doc.element(child) {
+        if let Some((ns, _, local)) = doc.element_qname_parts(child) {
             if seen
-                || element.name.local_name != expected
-                || element.name.namespace_uri.as_deref() != Some(bergshamra_core::ns::XMLSEC_PQ)
-                || !element.attributes.is_empty()
-                || doc.children_iter(child).any(|n| doc.element(n).is_some())
+                || local != expected
+                || ns != Some(bergshamra_core::ns::XMLSEC_PQ)
+                || doc.has_attributes(child)
+                || doc
+                    .children_iter(child)
+                    .any(|n| doc.node_kind_tag_of(n) == Some(NodeKindTag::Element))
                 || !doc.text_content_deep(child).trim().is_empty()
             {
                 return Err(CryptoError::VerificationFailed("Unsupported PQ signature parameters: only one correctly encoded empty context is permitted".into()));
@@ -152,24 +180,40 @@ fn validate_signature_algorithms(
     Ok(())
 }
 
+/// Collect selected `{XMLDSig}Signature` nodes in document order without
+/// allocating a full descendant vector or populating `uppsala`'s view cache.
+fn find_selected_signatures(doc: &Document<'_>, selection: SignatureSelection) -> Vec<NodeId> {
+    let Some(root) = doc.document_element() else {
+        return Vec::new();
+    };
+    if doc.is_compact() && doc.resolve_namespace_id(XMLDSIG_NS).is_none() {
+        return Vec::new();
+    }
+    let limit = match selection {
+        SignatureSelection::First => 1,
+        SignatureSelection::All => usize::MAX,
+    };
+    let mut signatures = Vec::new();
+    doc.scan_descendants_matching(
+        root,
+        2,
+        Some(XMLDSIG_NS),
+        "Signature",
+        limit,
+        &mut signatures,
+    );
+    signatures
+}
+
+#[cfg(test)]
 fn validate_enveloped_algorithm_policy(
     doc: &Document<'_>,
     policy: &AlgorithmPolicy,
     reject_hmac_signatures: bool,
     selection: SignatureSelection,
 ) -> Result<(), CryptoError> {
-    let Some(root) = doc.document_element() else {
-        return Ok(());
-    };
-
-    for signature in std::iter::once(root)
-        .chain(doc.descendants(root))
-        .filter(|node| is_dsig_element(doc, *node, "Signature"))
-    {
+    for signature in find_selected_signatures(doc, selection) {
         validate_signature_algorithms(doc, signature, policy, reject_hmac_signatures)?;
-        if matches!(selection, SignatureSelection::First) {
-            break;
-        }
     }
 
     Ok(())
@@ -217,10 +261,7 @@ fn validate_signature_transforms(
     for reference in references {
         // A missing URI attribute is read as "" (the whole document) by the
         // verifier, so apply the same reading here.
-        let uri = doc
-            .element(reference)
-            .and_then(|element| element.get_attribute("URI"))
-            .unwrap_or("");
+        let uri = doc.get_attribute(reference, "URI").unwrap_or("");
         if !policy.allows_reference_uri(uri) {
             return Err(CryptoError::VerificationFailed(format!(
                 "Reference URI {} is not allowed by the transform policy \
@@ -254,8 +295,8 @@ fn validate_signature_transforms(
             .into_iter()
             .flat_map(|transforms| doc.children_iter(transforms))
             .filter(|child| {
-                doc.element(*child)
-                    .is_some_and(|element| element.name.local_name == "Transform")
+                doc.element_qname_parts(*child)
+                    .is_some_and(|(_, _, local)| local == "Transform")
             })
             .enumerate()
         {
@@ -270,8 +311,8 @@ fn validate_signature_transforms(
             }
             if !is_dsig_element(doc, transform, "Transform") {
                 let namespace = doc
-                    .element(transform)
-                    .and_then(|element| element.name.namespace_uri.as_deref())
+                    .element_qname_parts(transform)
+                    .and_then(|(ns, _, _)| ns)
                     .unwrap_or("");
                 return Err(CryptoError::VerificationFailed(format!(
                     "Reference has a Transform element in the namespace {} instead of the \
@@ -333,14 +374,13 @@ fn validate_signature_key_info(
         return Ok(());
     }
     for key_info in doc.children_iter(signature).filter(|child| {
-        doc.element(*child)
-            .is_some_and(|element| element.name.local_name == "KeyInfo")
+        doc.element_qname_parts(*child)
+            .is_some_and(|(_, _, local)| local == "KeyInfo")
     }) {
         for child in doc.children_iter(key_info) {
-            let Some(element) = doc.element(child) else {
+            let Some((_, _, local)) = doc.element_qname_parts(child) else {
                 continue;
             };
-            let local = &*element.name.local_name;
             if local == "RetrievalMethod" || local == "KeyInfoReference" {
                 return Err(CryptoError::VerificationFailed(format!(
                     "KeyInfo contains a {local}; the transform policy does not allow key \
@@ -354,6 +394,7 @@ fn validate_signature_key_info(
 
 /// Check every selected signature's `Reference` URIs and transforms against the
 /// policy, on the document the verifier is about to process, before it does.
+#[cfg(test)]
 fn validate_enveloped_transform_policy(
     doc: &Document<'_>,
     policy: &TransformPolicy,
@@ -363,22 +404,36 @@ fn validate_enveloped_transform_policy(
         return Ok(());
     }
 
-    let Some(root) = doc.document_element() else {
-        return Ok(());
-    };
-
-    for signature in std::iter::once(root)
-        .chain(doc.descendants(root))
-        .filter(|node| is_dsig_element(doc, *node, "Signature"))
-    {
+    for signature in find_selected_signatures(doc, selection) {
         validate_signature_transforms(doc, signature, policy)?;
         validate_signature_key_info(doc, signature, policy)?;
-        if matches!(selection, SignatureSelection::First) {
-            break;
-        }
     }
 
     Ok(())
+}
+
+/// Wrap an extracted `<ds:Signature>` fragment with the root element's
+/// namespace declarations so it can be parsed standalone under
+/// `parse_secure_metadata` without building a DOM for the rest of the document.
+fn wrap_signature_fragment(sig_xml: &str, root_ns_decls: &[(String, String)]) -> String {
+    use bergshamra_c14n::escape::escape_attr;
+    let mut wrapped = String::with_capacity(sig_xml.len() + root_ns_decls.len() * 48 + 32);
+    wrapped.push_str("<_gwrap");
+    for (prefix, uri) in root_ns_decls {
+        if prefix.is_empty() {
+            wrapped.push_str(" xmlns=\"");
+        } else {
+            wrapped.push_str(" xmlns:");
+            wrapped.push_str(prefix);
+            wrapped.push_str("=\"");
+        }
+        wrapped.push_str(&escape_attr(uri));
+        wrapped.push('"');
+    }
+    wrapped.push('>');
+    wrapped.push_str(sig_xml);
+    wrapped.push_str("</_gwrap>");
+    wrapped
 }
 
 /// SAML-specific signature verifier that wraps bergshamra's XML-DSig verification.
@@ -402,33 +457,17 @@ fn validate_enveloped_transform_policy(
 /// that each signed reference target is either the document root, an ancestor of the
 /// `<Signature>`, or a sibling of the `<Signature>`. This prevents XML Signature
 /// Wrapping attacks where signed content is moved to an unexpected position.
-#[derive(Clone)]
 pub struct SamlVerifier {
-    keys_manager: KeysManager,
+    /// Reusable XML-DSig context holding the trusted keys and backend flags.
+    /// Storing `DsigContext` directly avoids cloning `KeysManager` (all parsed
+    /// public keys and X.509 DER chains) on every verification call.
+    dsig_ctx: DsigContext,
     /// Signature and reference-digest algorithms accepted before crypto dispatch.
     algorithm_policy: AlgorithmPolicy,
     /// Reference transforms and URIs accepted before the signature is processed.
     transform_policy: TransformPolicy,
     /// Per E91: reject signatures containing ds:Object elements.
     reject_ds_object: bool,
-    /// When true (default), only use keys from the KeysManager, never inline.
-    /// This prevents trusting attacker-embedded certificates in KeyInfo.
-    trusted_keys_only: bool,
-    /// When true (default), enforce positional constraints on reference targets
-    /// to prevent XML Signature Wrapping (XSW) attacks.
-    strict_verification: bool,
-    /// Skip X.509 time checks (NotBefore/NotAfter) during verification.
-    /// Useful when the IdP certificate has expired but is still functionally valid.
-    skip_time_checks: bool,
-    /// Minimum HMAC output length in bits to prevent HMAC truncation attacks
-    /// (CVE-2009-0217). Default: 160 bits.
-    hmac_min_out_len: usize,
-    /// Require every signed reference digest to be verified locally.
-    /// Default: true.
-    require_reference_digests: bool,
-    /// Allow raw inline KeyValue / DEREncodedKeyValue signatures even when
-    /// trust anchors are configured. Default: false.
-    allow_raw_inline_keyinfo_with_trust_anchors: bool,
     /// Reject HMAC-based `SignatureMethod` algorithms outright. Default: true.
     /// SAML IdPs sign with asymmetric keys, so a legitimate response is never
     /// HMAC-signed; rejecting HMAC closes a symmetric key-confusion class as
@@ -436,46 +475,56 @@ pub struct SamlVerifier {
     reject_hmac_signatures: bool,
 }
 
+impl Clone for SamlVerifier {
+    fn clone(&self) -> Self {
+        let dsig_ctx = DsigContext::new(self.dsig_ctx.keys_manager.clone())
+            .with_trusted_keys_only(self.dsig_ctx.trusted_keys_only)
+            .with_strict_verification(self.dsig_ctx.strict_verification)
+            .with_skip_time_checks(self.dsig_ctx.skip_time_checks)
+            .with_hmac_min_out_len(self.dsig_ctx.hmac_min_out_len)
+            .with_require_reference_digests(self.dsig_ctx.require_reference_digests)
+            .with_allow_raw_inline_keyinfo_with_trust_anchors(
+                self.dsig_ctx.allow_raw_inline_keyinfo_with_trust_anchors,
+            );
+        Self {
+            dsig_ctx,
+            algorithm_policy: self.algorithm_policy.clone(),
+            transform_policy: self.transform_policy.clone(),
+            reject_ds_object: self.reject_ds_object,
+            reject_hmac_signatures: self.reject_hmac_signatures,
+        }
+    }
+}
+
 impl SamlVerifier {
     /// Create a new SAML verifier with the given key manager.
     /// By default, ds:Object elements in signatures are rejected (per E91),
     /// and only pre-configured trusted keys are used for verification.
     pub fn new(keys_manager: KeysManager) -> Self {
-        Self {
-            keys_manager,
-            algorithm_policy: AlgorithmPolicy::default(),
-            transform_policy: TransformPolicy::default(),
-            reject_ds_object: true,
-            trusted_keys_only: true,
-            strict_verification: true,
-            skip_time_checks: false,
-            hmac_min_out_len: DEFAULT_HMAC_MIN_OUT_LEN_BITS,
-            require_reference_digests: true,
-            allow_raw_inline_keyinfo_with_trust_anchors: false,
-            reject_hmac_signatures: true,
-        }
+        Self::with_ds_object_rejection(keys_manager, true)
     }
 
     /// Create a new SAML verifier with explicit ds:Object rejection setting.
     pub fn with_ds_object_rejection(keys_manager: KeysManager, reject_ds_object: bool) -> Self {
+        let dsig_ctx = DsigContext::new(keys_manager)
+            .with_trusted_keys_only(true)
+            .with_strict_verification(true)
+            .with_skip_time_checks(false)
+            .with_hmac_min_out_len(DEFAULT_HMAC_MIN_OUT_LEN_BITS)
+            .with_require_reference_digests(true)
+            .with_allow_raw_inline_keyinfo_with_trust_anchors(false);
         Self {
-            keys_manager,
+            dsig_ctx,
             algorithm_policy: AlgorithmPolicy::default(),
             transform_policy: TransformPolicy::default(),
             reject_ds_object,
-            trusted_keys_only: true,
-            strict_verification: true,
-            skip_time_checks: false,
-            hmac_min_out_len: DEFAULT_HMAC_MIN_OUT_LEN_BITS,
-            require_reference_digests: true,
-            allow_raw_inline_keyinfo_with_trust_anchors: false,
             reject_hmac_signatures: true,
         }
     }
 
     /// Set whether to skip X.509 time checks (NotBefore/NotAfter).
     pub fn set_skip_time_checks(&mut self, skip: bool) {
-        self.skip_time_checks = skip;
+        self.dsig_ctx.skip_time_checks = skip;
     }
 
     /// Set the signature and reference-digest algorithm policy.
@@ -515,7 +564,7 @@ impl SamlVerifier {
     /// When false, inline keys are tried first (standard XML-DSig behavior),
     /// which is less secure for SAML but may be needed for interop testing.
     pub fn set_trusted_keys_only(&mut self, trusted: bool) {
-        self.trusted_keys_only = trusted;
+        self.dsig_ctx.trusted_keys_only = trusted;
     }
 
     /// Set whether to enforce strict reference position checks (XSW protection).
@@ -528,7 +577,7 @@ impl SamlVerifier {
     /// When false, any reference target position is accepted (standard XML-DSig
     /// behavior), which may be needed for non-SAML or interop use cases.
     pub fn set_strict_verification(&mut self, strict: bool) {
-        self.strict_verification = strict;
+        self.dsig_ctx.strict_verification = strict;
     }
 
     /// Set the minimum HMAC output length in bits (CVE-2009-0217 protection).
@@ -540,7 +589,7 @@ impl SamlVerifier {
     ///
     /// Default: 160 bits. Set to 0 to disable (not recommended).
     pub fn set_hmac_min_out_len(&mut self, bits: usize) {
-        self.hmac_min_out_len = bits;
+        self.dsig_ctx.hmac_min_out_len = bits;
     }
 
     /// Set whether XML-DSig verification requires local digest coverage for
@@ -549,7 +598,7 @@ impl SamlVerifier {
     /// Keep this enabled for SAML. Disable only for profiles that verify
     /// detached content bytes out of band.
     pub fn set_require_reference_digests(&mut self, require: bool) {
-        self.require_reference_digests = require;
+        self.dsig_ctx.require_reference_digests = require;
     }
 
     /// Set whether raw inline `<KeyValue>` / `<DEREncodedKeyValue>` keys may
@@ -559,7 +608,7 @@ impl SamlVerifier {
     /// for non-SAML interop suites that intentionally combine trust anchors
     /// with raw inline test keys.
     pub fn set_allow_raw_inline_keyinfo_with_trust_anchors(&mut self, allow: bool) {
-        self.allow_raw_inline_keyinfo_with_trust_anchors = allow;
+        self.dsig_ctx.allow_raw_inline_keyinfo_with_trust_anchors = allow;
     }
 
     /// Set whether HMAC-based `SignatureMethod` algorithms are rejected.
@@ -577,13 +626,18 @@ impl SamlVerifier {
     /// Per E91: checks for and rejects `<ds:Object>` elements in the signature
     /// if `reject_ds_object` is enabled.
     ///
-    /// Policy checks and cryptographic verification share one parsed document.
-    /// The original source is retained for backend transform fallbacks; the
-    /// document is never mutated between parsing and verification.
+    /// Root-level enveloped signatures (such as SAML metadata aggregates like
+    /// eduGAIN) use `bergshamra`'s zero-DOM streaming C14N + pipelined digest
+    /// path after validating all SAML guards on the `<ds:Signature>` fragment
+    /// and pre-screening the payload bytes for forbidden constructs. All other
+    /// shapes share a single compact-arena parsed document between guards and
+    /// cryptographic verification.
     pub fn verify_enveloped(&self, signed_xml: &str) -> Result<VerifyResult, CryptoError> {
+        if let Some(result) = self.try_verify_enveloped_streaming(signed_xml)? {
+            return Ok(result);
+        }
         let doc = self.parse_enveloped(signed_xml, SignatureSelection::First)?;
-        let ctx = self.dsig_context();
-        let result = verify_document_with_source(&ctx, &doc, Some(signed_xml))?;
+        let result = verify_document_with_source(&self.dsig_ctx, &doc, Some(signed_xml))?;
         Ok(result)
     }
 
@@ -605,9 +659,185 @@ impl SamlVerifier {
     /// [`verify_enveloped`](Self::verify_enveloped).
     pub fn verify_all_enveloped(&self, signed_xml: &str) -> Result<Vec<VerifyResult>, CryptoError> {
         let doc = self.parse_enveloped(signed_xml, SignatureSelection::All)?;
-        let ctx = self.dsig_context();
-        let results = verify_all_document_with_source(&ctx, &doc, Some(signed_xml))?;
+        let results = verify_all_document_with_source(&self.dsig_ctx, &doc, Some(signed_xml))?;
         Ok(results)
+    }
+
+    /// Verify the first `<Signature>` in an already-parsed [`Document`],
+    /// avoiding a second XML parse for callers that already parsed the message
+    /// (for example with [`parse_secure`](crate::xml::parse_secure) or
+    /// [`parse_secure_metadata`](crate::xml::parse_secure_metadata)).
+    ///
+    /// Applies the same CDATA, split-text, E91 `<ds:Object>`, algorithm-policy,
+    /// and transform-policy guards directly on `doc` before invoking the DSig
+    /// backend.
+    pub fn verify_enveloped_document(
+        &self,
+        doc: &Document<'_>,
+    ) -> Result<VerifyResult, CryptoError> {
+        self.validate_document_guards(doc, SignatureSelection::First)?;
+        let result = verify_document(&self.dsig_ctx, doc)?;
+        Ok(result)
+    }
+
+    /// Verify **every** `<Signature>` in an already-parsed [`Document`],
+    /// returning one [`VerifyResult`] per signature in document order without
+    /// reparsing the XML.
+    ///
+    /// Applies the same CDATA, split-text, E91 `<ds:Object>`, algorithm-policy,
+    /// and transform-policy guards directly on `doc` before invoking the DSig
+    /// backend.
+    pub fn verify_all_enveloped_document(
+        &self,
+        doc: &Document<'_>,
+    ) -> Result<Vec<VerifyResult>, CryptoError> {
+        self.validate_document_guards(doc, SignatureSelection::All)?;
+        let results = verify_all_document(&self.dsig_ctx, doc)?;
+        Ok(results)
+    }
+
+    /// Zero-DOM streaming verification fast path for root-level enveloped
+    /// signatures (SAML metadata feeds and single-entity MDQ responses).
+    ///
+    /// Returns `Ok(None)` whenever the document shape, raw-byte pre-screen, or
+    /// wrapper bounds cannot prove exact parity with the full DOM path, so
+    /// [`verify_enveloped`](Self::verify_enveloped) transparently falls back to
+    /// [`parse_enveloped`](Self::parse_enveloped).
+    fn try_verify_enveloped_streaming(
+        &self,
+        signed_xml: &str,
+    ) -> Result<Option<VerifyResult>, CryptoError> {
+        let Some(sig_info) = inspect_enveloped_signature(signed_xml, STREAM_ID_ATTRS) else {
+            return Ok(None);
+        };
+        if sig_info.root_ns_decls.len() > MAX_STREAM_WRAPPER_NS {
+            return Ok(None);
+        }
+
+        // Pre-screen bytes outside the signature fragment so we never bypass
+        // DTD/CDATA/split-text/E91 checks when skipping full-DOM parsing:
+        // - `head` (prolog + root start tag): must not carry DTD/ENTITY/CDATA.
+        // - `tail` (entire payload after `</ds:Signature>`): must not contain
+        //   `<!` (comments, CDATA, DTD) or `<?` (PIs), guaranteeing both
+        //   `forbid_cdata` and `reject_split_metadata_text` hold vacuously.
+        // - When E91 is active, `tail` must not contain `<Object` or `:Object`.
+        let head = &signed_xml[..sig_info.sig_range.start];
+        let tail = &signed_xml[sig_info.sig_range.end..];
+        if head.contains("<!DOCTYPE")
+            || head.contains("<!ENTITY")
+            || head.contains("<![CDATA[")
+            || tail.contains("<!")
+            || tail.contains("<?")
+        {
+            return Ok(None);
+        }
+        if self.reject_ds_object && (tail.contains("<Object") || tail.contains(":Object")) {
+            return Ok(None);
+        }
+
+        let check_algorithms =
+            !self.algorithm_policy.is_permissive() || self.reject_hmac_signatures;
+        let check_transforms = !self.transform_policy.is_permissive();
+
+        // Parse only the small `<ds:Signature>` fragment wrapped with root
+        // namespace declarations and enforce every SAML policy guard on it.
+        if self.reject_ds_object || check_algorithms || check_transforms {
+            let sig_xml = &signed_xml[sig_info.sig_range.clone()];
+            let wrapped = wrap_signature_fragment(sig_xml, &sig_info.root_ns_decls);
+            let Ok(sig_doc) = crate::xml::parse_secure_metadata(&wrapped) else {
+                return Ok(None);
+            };
+            let Some(wrap_root) = sig_doc.document_element() else {
+                return Ok(None);
+            };
+            let Some(sig_node) = sig_doc
+                .children_iter(wrap_root)
+                .find(|&c| is_dsig_element(&sig_doc, c, "Signature"))
+            else {
+                return Ok(None);
+            };
+
+            if self.reject_ds_object
+                && crate::security::signature::contains_ds_object_document(&sig_doc)
+            {
+                return Err(CryptoError::SignatureContainsDsObject);
+            }
+            if check_algorithms {
+                validate_signature_algorithms(
+                    &sig_doc,
+                    sig_node,
+                    &self.algorithm_policy,
+                    self.reject_hmac_signatures,
+                )?;
+            }
+            if check_transforms {
+                validate_signature_transforms(&sig_doc, sig_node, &self.transform_policy)?;
+                validate_signature_key_info(&sig_doc, sig_node, &self.transform_policy)?;
+            }
+        }
+
+        match verify_streaming(&self.dsig_ctx, signed_xml) {
+            Ok(result) => Ok(Some(result)),
+            // Preserve exact guard parse-error wrapping on malformed XML when
+            // any SAML guard is enabled.
+            Err(bergshamra_core::Error::XmlParse(_))
+                if self.reject_ds_object || check_algorithms || check_transforms =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Run all configured SAML verification guards directly on a parsed
+    /// document without materializing `uppsala`'s view cache.
+    fn validate_document_guards(
+        &self,
+        doc: &Document<'_>,
+        selection: SignatureSelection,
+    ) -> Result<(), CryptoError> {
+        let check_algorithms =
+            !self.algorithm_policy.is_permissive() || self.reject_hmac_signatures;
+        let check_transforms = !self.transform_policy.is_permissive();
+
+        // Guard against callers passing a raw `uppsala::parse` document carrying
+        // CDATA or split text when any SAML guard is enabled. Both checks are
+        // O(1) on compact trees when no CDATA/comment/PI exists.
+        if self.reject_ds_object || check_algorithms || check_transforms {
+            if doc.has_any_misc_kind(false, false, true) {
+                return Err(CryptoError::VerificationFailed(
+                    "document contained illegal CDATA sections".to_string(),
+                ));
+            }
+            crate::xml::deserialize::check_split_metadata_text(doc).map_err(|error| {
+                CryptoError::VerificationFailed(format!("invalid metadata XML: {error}"))
+            })?;
+        }
+
+        if self.reject_ds_object && crate::security::signature::contains_ds_object_document(doc) {
+            return Err(CryptoError::SignatureContainsDsObject);
+        }
+
+        if check_algorithms || check_transforms {
+            let signatures = find_selected_signatures(doc, selection);
+            if check_algorithms {
+                for &signature in &signatures {
+                    validate_signature_algorithms(
+                        doc,
+                        signature,
+                        &self.algorithm_policy,
+                        self.reject_hmac_signatures,
+                    )?;
+                }
+            }
+            if check_transforms {
+                for &signature in &signatures {
+                    validate_signature_transforms(doc, signature, &self.transform_policy)?;
+                    validate_signature_key_info(doc, signature, &self.transform_policy)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Parse once and apply the existing guards in their original order.
@@ -644,28 +874,31 @@ impl SamlVerifier {
         if self.reject_ds_object && crate::security::signature::contains_ds_object_document(&doc) {
             return Err(CryptoError::SignatureContainsDsObject);
         }
-        validate_enveloped_algorithm_policy(
-            &doc,
-            &self.algorithm_policy,
-            self.reject_hmac_signatures,
-            selection,
-        )?;
-        validate_enveloped_transform_policy(&doc, &self.transform_policy, selection)?;
+        if check_algorithms || check_transforms {
+            let signatures = find_selected_signatures(&doc, selection);
+            if check_algorithms {
+                for &signature in &signatures {
+                    validate_signature_algorithms(
+                        &doc,
+                        signature,
+                        &self.algorithm_policy,
+                        self.reject_hmac_signatures,
+                    )?;
+                }
+            }
+            if check_transforms {
+                for &signature in &signatures {
+                    validate_signature_transforms(&doc, signature, &self.transform_policy)?;
+                    validate_signature_key_info(&doc, signature, &self.transform_policy)?;
+                }
+            }
+        }
         Ok(doc)
     }
 
-    /// Build a [`DsigContext`] from this verifier's configured policy. Shared by
-    /// the single-signature and all-signatures enveloped verification paths.
-    fn dsig_context(&self) -> DsigContext {
-        DsigContext::new(self.keys_manager.clone())
-            .with_trusted_keys_only(self.trusted_keys_only)
-            .with_strict_verification(self.strict_verification)
-            .with_skip_time_checks(self.skip_time_checks)
-            .with_hmac_min_out_len(self.hmac_min_out_len)
-            .with_require_reference_digests(self.require_reference_digests)
-            .with_allow_raw_inline_keyinfo_with_trust_anchors(
-                self.allow_raw_inline_keyinfo_with_trust_anchors,
-            )
+    #[cfg(test)]
+    fn dsig_context(&self) -> &DsigContext {
+        &self.dsig_ctx
     }
 
     /// Verify HTTP Redirect binding detached signature.
@@ -708,6 +941,7 @@ impl SamlVerifier {
             .map_err(CryptoError::BergshamraError)?;
         let mut compatible = false;
         for key in self
+            .dsig_ctx
             .keys_manager
             .keys()
             .filter(|key| matches!(key.usage, KeyUsage::Verify | KeyUsage::Any))
@@ -739,7 +973,7 @@ impl SamlVerifier {
 
     /// Get a reference to the underlying keys manager.
     pub fn keys_manager(&self) -> &KeysManager {
-        &self.keys_manager
+        &self.dsig_ctx.keys_manager
     }
 
     /// Get the active signature and Reference-digest algorithm policy.
@@ -1001,5 +1235,83 @@ mod tests {
                 .contains("not allowed by SAML algorithm policy"),
             "unexpected error: {err}"
         );
+    }
+
+    /// Verify parity between the zero-DOM streaming `verify_enveloped` path and
+    /// the pre-parsed `verify_enveloped_document` / `verify_all_enveloped_document`
+    /// paths on root-level signed metadata.
+    ///
+    /// Why each sub-case is checked here:
+    /// - Valid root-level signature: proves streaming C14N + pipelined digest
+    ///   agrees with DOM verification.
+    /// - Tampered entityID: proves digest mismatch is caught on both paths.
+    /// - `<ds:Object>` inside `<ds:Signature>`: proves the streaming fragment
+    ///   validator enforces E91 before crypto dispatch.
+    /// - CDATA in the payload tail: proves the raw-byte pre-screen triggers DOM
+    ///   fallback and fails closed rather than bypassing `forbid_cdata`.
+    /// - Comment splitting element text in the payload tail: proves the raw-byte
+    ///   pre-screen triggers DOM fallback so `reject_split_metadata_text` catches
+    ///   CVE-2017-11427-class text truncation.
+    #[test]
+    fn streaming_and_document_verify_maintain_security_parity() {
+        let key_pem = include_bytes!("../../tests/fixtures/enc-key.pem");
+        let cert_pem = include_bytes!("../../tests/fixtures/enc-cert.pem");
+        let mut sign_km = KeysManager::new();
+        let mut key = bergshamra_keys::loader::load_pem_auto(key_pem, None).unwrap();
+        let cert = bergshamra_keys::loader::load_x509_cert_pem(cert_pem).unwrap();
+        key.x509_chain = cert.x509_chain.clone();
+        sign_km.add_key(key);
+        let signer = crate::crypto::SamlSigner::new(sign_km);
+
+        let mut verify_km = KeysManager::new();
+        verify_km.add_key(cert);
+        let verifier = SamlVerifier::new(verify_km);
+
+        let template = r##"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_meta1" entityID="https://idp.example.org/entity"><ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="#_meta1"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature><md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/></md:EntityDescriptor>"##;
+
+        // Streaming signing + streaming verify + pre-parsed document verify.
+        let signed = signer.sign_enveloped(template).unwrap();
+        assert!(verifier.verify_enveloped(&signed).unwrap().is_valid());
+        let doc = crate::xml::parse_secure_metadata(&signed).unwrap();
+        assert!(verifier.verify_enveloped_document(&doc).unwrap().is_valid());
+        let all = verifier.verify_all_enveloped_document(&doc).unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(all[0].is_valid());
+
+        // Tampered payload must fail both streaming and document verification.
+        let tampered = signed.replace(
+            "https://idp.example.org/entity",
+            "https://evil.example.org/entity",
+        );
+        assert!(!verifier.verify_enveloped(&tampered).unwrap().is_valid());
+        let tampered_doc = crate::xml::parse_secure_metadata(&tampered).unwrap();
+        assert!(!verifier
+            .verify_enveloped_document(&tampered_doc)
+            .unwrap()
+            .is_valid());
+
+        // E91 `<ds:Object>` inside signature must be rejected on streaming path.
+        let with_obj = signed.replace(
+            "</ds:Signature>",
+            "<ds:Object>payload</ds:Object></ds:Signature>",
+        );
+        assert!(matches!(
+            verifier.verify_enveloped(&with_obj),
+            Err(CryptoError::SignatureContainsDsObject)
+        ));
+
+        // CDATA in payload tail must force DOM fallback and fail closed.
+        let with_cdata = signed.replace(
+            "</md:EntityDescriptor>",
+            "<md:Extensions><![CDATA[x]]></md:Extensions></md:EntityDescriptor>",
+        );
+        assert!(verifier.verify_enveloped(&with_cdata).is_err());
+
+        // Split text via comment in payload tail must force DOM fallback and reject.
+        let with_split_text = signed.replace(
+            "</md:EntityDescriptor>",
+            "<md:Organization><md:OrganizationName xml:lang=\"en\">Foo<!--split-->Bar</md:OrganizationName></md:Organization></md:EntityDescriptor>",
+        );
+        assert!(verifier.verify_enveloped(&with_split_text).is_err());
     }
 }

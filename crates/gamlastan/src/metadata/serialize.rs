@@ -11,7 +11,7 @@ use uppsala::XmlWriter;
 use crate::core::namespace::{SAML_ASSERTION_NS, SAML_METADATA_NS, XMLDSIG_NS, XMLENC_NS};
 
 use crate::xml::error::XmlError;
-use crate::xml::helpers::format_datetime;
+use crate::xml::helpers::{format_datetime, format_u64_buf};
 use crate::xml::serialize::SamlSerialize;
 
 use crate::metadata::types::affiliation::AffiliationDescriptor;
@@ -34,11 +34,15 @@ use crate::metadata::types::sp::{AttributeConsumingService, RequestedAttribute, 
 // ── Helper: write endpoint ─────────────────────────────────────────────────
 
 fn write_endpoint(w: &mut XmlWriter, tag: &str, ep: &Endpoint) -> Result<(), XmlError> {
-    let mut attrs: Vec<(&str, &str)> = vec![("Binding", &ep.binding), ("Location", &ep.location)];
+    let mut attrs = [("", ""); 3];
+    attrs[0] = ("Binding", ep.binding.as_str());
+    attrs[1] = ("Location", ep.location.as_str());
+    let mut len = 2;
     if let Some(ref rl) = ep.response_location {
-        attrs.push(("ResponseLocation", rl));
+        attrs[len] = ("ResponseLocation", rl.as_str());
+        len += 1;
     }
-    w.empty_element(tag, &attrs);
+    w.empty_element(tag, &attrs[..len]);
     Ok(())
 }
 
@@ -47,21 +51,22 @@ fn write_indexed_endpoint(
     tag: &str,
     ep: &IndexedEndpoint,
 ) -> Result<(), XmlError> {
-    let index_str = ep.index.to_string();
-    let mut attrs: Vec<(&str, &str)> = vec![
-        ("Binding", &ep.endpoint.binding),
-        ("Location", &ep.endpoint.location),
-        ("index", &index_str),
-    ];
+    let mut idx_buf = [0u8; 20];
+    let index_str = format_u64_buf(u64::from(ep.index), &mut idx_buf);
+    let mut attrs = [("", ""); 5];
+    attrs[0] = ("Binding", ep.endpoint.binding.as_str());
+    attrs[1] = ("Location", ep.endpoint.location.as_str());
+    attrs[2] = ("index", index_str);
+    let mut len = 3;
     if let Some(ref rl) = ep.endpoint.response_location {
-        attrs.push(("ResponseLocation", rl));
+        attrs[len] = ("ResponseLocation", rl.as_str());
+        len += 1;
     }
-    let is_default_str;
     if let Some(is_default) = ep.is_default {
-        is_default_str = if is_default { "true" } else { "false" };
-        attrs.push(("isDefault", is_default_str));
+        attrs[len] = ("isDefault", if is_default { "true" } else { "false" });
+        len += 1;
     }
-    w.empty_element(tag, &attrs);
+    w.empty_element(tag, &attrs[..len]);
     Ok(())
 }
 
@@ -123,11 +128,13 @@ fn write_encryption_method(w: &mut XmlWriter, em: &EncryptionMethod) -> Result<(
 // ── KeyDescriptor ──────────────────────────────────────────────────────────
 
 fn write_key_descriptor(w: &mut XmlWriter, kd: &KeyDescriptor) -> Result<(), XmlError> {
-    let mut attrs: Vec<(&str, &str)> = Vec::new();
+    let mut attrs = [("", ""); 1];
+    let mut len = 0;
     if let Some(ref use_) = kd.use_ {
-        attrs.push(("use", use_.as_str()));
+        attrs[len] = ("use", use_.as_str());
+        len += 1;
     }
-    w.start_element("md:KeyDescriptor", &attrs);
+    w.start_element("md:KeyDescriptor", &attrs[..len]);
     // Write KeyInfo raw XML
     if !kd.key_info_xml.is_empty() {
         w.raw(&kd.key_info_xml);

@@ -43,28 +43,25 @@ pub fn contains_ds_object(signature_xml: &str) -> Result<bool, uppsala::XmlError
 /// E91 scan for a document already parsed under the caller's security policy.
 ///
 /// Keep the public string helper and the verifier on the same namespace-aware
-/// scan without requiring the verifier to parse its input again.
+/// scan without requiring the verifier to parse its input again. Uses
+/// `uppsala`'s zero-materialization compact scan so checking a document for
+/// `{XMLDSig}Object` never allocates a full descendant vector or populates
+/// `view_cache`.
 pub(crate) fn contains_ds_object_document(doc: &uppsala::Document<'_>) -> bool {
     const XMLDSIG_NS: &str = "http://www.w3.org/2000/09/xmldsig#";
     let Some(root) = doc.document_element() else {
         return false;
     };
-
-    for node in doc.descendants(root) {
-        let Some(elem) = doc.element(node) else {
-            continue;
-        };
-
-        // E91 is namespace based: any element whose expanded name is
-        // {XMLDSig}Object is forbidden, independent of prefix choice.
-        if elem.name.local_name == "Object"
-            && elem.name.namespace_uri.as_deref() == Some(XMLDSIG_NS)
-        {
-            return true;
-        }
+    if doc.is_compact() && doc.resolve_namespace_id(XMLDSIG_NS).is_none() {
+        return false;
     }
 
-    false
+    // `scan_descendants_matching` includes `root`, whereas `doc.descendants(root)`
+    // excludes `root`; asking for limit 2 lets us ignore a match on `root` while
+    // still stopping at the first descendant match.
+    let mut found = Vec::new();
+    doc.scan_descendants_matching(root, 2, Some(XMLDSIG_NS), "Object", 2, &mut found);
+    found.into_iter().any(|node| node != root)
 }
 
 /// HMAC-family XML-DSig `SignatureMethod` URIs.
@@ -123,21 +120,26 @@ pub fn contains_hmac_signature_method(signed_xml: &str) -> Result<bool, uppsala:
     let Some(root) = doc.document_element() else {
         return Ok(false);
     };
+    if doc.is_compact() && doc.resolve_namespace_id(XMLDSIG_NS).is_none() {
+        return Ok(false);
+    }
 
-    for node in doc.descendants(root) {
-        let Some(elem) = doc.element(node) else {
+    let mut methods = Vec::new();
+    doc.scan_descendants_matching(
+        root,
+        2,
+        Some(XMLDSIG_NS),
+        "SignatureMethod",
+        usize::MAX,
+        &mut methods,
+    );
+    for node in methods {
+        if node == root {
             continue;
-        };
-
-        // Match {XMLDSig}SignatureMethod by expanded name, then test its
-        // Algorithm attribute against the HMAC list.
-        if elem.name.local_name == "SignatureMethod"
-            && elem.name.namespace_uri.as_deref() == Some(XMLDSIG_NS)
-        {
-            if let Some(alg) = elem.get_attribute("Algorithm") {
-                if is_hmac_algorithm(alg) {
-                    return Ok(true);
-                }
+        }
+        if let Some(alg) = doc.get_attribute(node, "Algorithm") {
+            if is_hmac_algorithm(alg) {
+                return Ok(true);
             }
         }
     }

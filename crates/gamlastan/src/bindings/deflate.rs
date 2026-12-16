@@ -20,7 +20,12 @@ const MAX_DECOMPRESSED_SIZE: usize = 1024 * 1024;
 ///
 /// Used when encoding SAML messages for the HTTP Redirect binding.
 pub fn deflate_compress(data: &[u8]) -> Result<Vec<u8>, BindingError> {
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    // SAML XML compresses to ~35-50% of its raw length; pre-sizing avoids
+    // repeated output-buffer reallocations during compression.
+    let mut encoder = DeflateEncoder::new(
+        Vec::with_capacity(data.len() / 2 + 32),
+        Compression::default(),
+    );
     encoder
         .write_all(data)
         .map_err(|e| BindingError::DeflateError(e.to_string()))?;
@@ -35,7 +40,9 @@ pub fn deflate_compress(data: &[u8]) -> Result<Vec<u8>, BindingError> {
 /// Enforces a maximum decompressed size to prevent decompression bombs.
 pub fn deflate_decompress(data: &[u8]) -> Result<Vec<u8>, BindingError> {
     let mut decoder = DeflateDecoder::new(data);
-    let mut result = Vec::new();
+    // Estimate ~3x expansion (clamped to MAX_DECOMPRESSED_SIZE) to avoid
+    // growth reallocations on typical deflated AuthnRequests/LogoutRequests.
+    let mut result = Vec::with_capacity(data.len().saturating_mul(3).min(MAX_DECOMPRESSED_SIZE));
 
     // Read in chunks to enforce size limit
     let mut buf = [0u8; 8192];

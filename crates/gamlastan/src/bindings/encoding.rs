@@ -26,35 +26,70 @@ pub fn base64_encode_no_pad(data: &[u8]) -> String {
 ///
 /// Accepts standard alphabet with or without padding; tolerates whitespace.
 pub fn base64_decode(encoded: &str) -> Result<Vec<u8>, BindingError> {
-    // Strip whitespace before decoding (base64 values in forms may have line breaks)
-    let cleaned: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
-    Ok(STANDARD.decode(&cleaned)?)
+    // Fast path: HTTP Redirect and most HTTP POST payloads carry contiguous
+    // ASCII base64 with no embedded line breaks or spaces. Decoding the raw
+    // slice directly avoids allocating a full-size temporary `String`.
+    if !encoded
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b >= 0x80)
+    {
+        return Ok(STANDARD.decode(encoded.as_bytes())?);
+    }
+    // Slow path: strip ASCII and Unicode whitespace (e.g. wrapped PEM/form lines).
+    let mut cleaned = String::with_capacity(encoded.len());
+    for ch in encoded.chars() {
+        if !ch.is_whitespace() {
+            cleaned.push(ch);
+        }
+    }
+    Ok(STANDARD.decode(cleaned.as_bytes())?)
 }
 
 /// URL-encode a string for use in query parameters (RFC 3986).
 ///
 /// Encodes everything except unreserved characters: A-Z a-z 0-9 - _ . ~
 pub fn url_encode(input: &str) -> String {
-    let mut result = String::with_capacity(input.len() * 3);
-    for byte in input.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                result.push(*byte as char);
+    let bytes = input.as_bytes();
+    // SAML base64 payloads and entity URLs are predominantly unreserved ASCII;
+    // reserving `len + len / 8` avoids the 3x over-allocation of worst-case
+    // escaping while still preventing reallocations on typical inputs.
+    let mut result = String::with_capacity(bytes.len() + bytes.len() / 8);
+    let mut span_start = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        let unreserved = matches!(
+            byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~'
+        );
+        if !unreserved {
+            if span_start < i {
+                // Unreserved bytes are strictly ASCII, so slicing `input` is
+                // always on a valid UTF-8 boundary.
+                result.push_str(&input[span_start..i]);
             }
-            _ => {
-                result.push('%');
-                result.push(HEX_UPPER[(*byte >> 4) as usize] as char);
-                result.push(HEX_UPPER[(*byte & 0x0F) as usize] as char);
-            }
+            let escaped = [
+                b'%',
+                HEX_UPPER[(byte >> 4) as usize],
+                HEX_UPPER[(byte & 0x0F) as usize],
+            ];
+            // SAFETY-FREE: `escaped` contains only ASCII `'%'` and hex digits.
+            result.push_str(std::str::from_utf8(&escaped).expect("ASCII hex escape"));
+            span_start = i + 1;
         }
+    }
+    if span_start < bytes.len() {
+        result.push_str(&input[span_start..]);
     }
     result
 }
 
 /// URL-decode a percent-encoded string.
 pub fn url_decode(input: &str) -> Result<String, BindingError> {
-    let mut result = Vec::with_capacity(input.len());
     let bytes = input.as_bytes();
+    // Fast path: unescaped values need no byte-by-byte copy or UTF-8 re-check.
+    if !bytes.contains(&b'%') && !bytes.contains(&b'+') {
+        return Ok(input.to_owned());
+    }
+    let mut result = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {

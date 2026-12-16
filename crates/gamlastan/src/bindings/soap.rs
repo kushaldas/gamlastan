@@ -55,19 +55,17 @@ pub fn soap_envelope_unwrap(soap_xml: &[u8]) -> Result<SoapUnwrapped, BindingErr
         .document_element()
         .ok_or_else(|| BindingError::InvalidSoapEnvelope("no root element".to_string()))?;
 
-    let root_elem = doc
-        .element(root)
+    let (root_ns, _, root_local) = doc
+        .element_qname_parts(root)
         .ok_or_else(|| BindingError::InvalidSoapEnvelope("invalid root element".to_string()))?;
 
     // Verify this is a SOAP 1.1 Envelope by expanded name. Local-name-only
     // checks would allow a non-SOAP element named Envelope to be accepted.
-    if root_elem.name.local_name != "Envelope"
-        || root_elem.name.namespace_uri.as_deref() != Some(SOAP11_NS)
-    {
+    if root_local != "Envelope" || root_ns != Some(SOAP11_NS) {
         return Err(BindingError::InvalidSoapEnvelope(format!(
             "expected SOAP 1.1 Envelope, got {{{}}}{}",
-            root_elem.name.namespace_uri.as_deref().unwrap_or(""),
-            root_elem.name.local_name,
+            root_ns.unwrap_or(""),
+            root_local,
         )));
     }
 
@@ -79,11 +77,8 @@ pub fn soap_envelope_unwrap(soap_xml: &[u8]) -> Result<SoapUnwrapped, BindingErr
     let mut header_content = None;
 
     for child in doc.children_iter(root) {
-        if let Some(elem) = doc.element(child) {
-            match (
-                elem.name.namespace_uri.as_deref(),
-                elem.name.local_name.as_ref(),
-            ) {
+        if let Some((ns, _, local)) = doc.element_qname_parts(child) {
+            match (ns, local) {
                 (Some(SOAP11_NS), "Header") => {
                     if header_seen {
                         return Err(BindingError::InvalidSoapEnvelope(
@@ -93,12 +88,11 @@ pub fn soap_envelope_unwrap(soap_xml: &[u8]) -> Result<SoapUnwrapped, BindingErr
                     header_seen = true;
 
                     // Extract header blocks as raw XML
-                    let header_children: Vec<_> = doc.children_iter(child).collect();
-                    if !header_children.is_empty() {
-                        let mut headers = String::new();
-                        for hc in &header_children {
-                            headers.push_str(&doc.node_to_xml(*hc));
-                        }
+                    let mut headers = String::new();
+                    for hc in doc.children_iter(child) {
+                        headers.push_str(&doc.node_to_xml(hc));
+                    }
+                    if !headers.is_empty() {
                         header_content = Some(headers);
                     }
                 }
@@ -121,37 +115,30 @@ pub fn soap_envelope_unwrap(soap_xml: &[u8]) -> Result<SoapUnwrapped, BindingErr
     let body_node = body_node
         .ok_or_else(|| BindingError::InvalidSoapEnvelope("no SOAP Body element".to_string()))?;
 
-    let mut body_children = Vec::new();
+    // Enforce the SOAP 1.1 single-body-child invariant without allocating a
+    // temporary `Vec<NodeId>` or materializing `NodeData` view caches.
+    let mut sole_body_child = None;
     for child in doc.children_iter(body_node) {
-        if doc.element(child).is_some() {
-            body_children.push(child);
-        }
-    }
-
-    match body_children.as_slice() {
-        [only] => {
-            let elem = doc.element(*only).ok_or_else(|| {
-                BindingError::InvalidSoapEnvelope("invalid SOAP Body child".to_string())
-            })?;
-            if elem.name.namespace_uri.as_deref() == Some(SOAP11_NS)
-                && elem.name.local_name == "Fault"
-            {
-                return parse_soap_fault(&doc, *only);
-            }
-        }
-        [] => {
-            return Err(BindingError::InvalidSoapEnvelope(
-                "no SAML element in SOAP Body".to_string(),
-            ));
-        }
-        _ => {
+        if doc.node_kind_tag_of(child) == Some(uppsala::NodeKindTag::Element)
+            && sole_body_child.replace(child).is_some()
+        {
             return Err(BindingError::InvalidSoapEnvelope(
                 "multiple element children in SOAP Body".to_string(),
             ));
         }
     }
 
-    let body_xml = doc.node_to_xml(body_children[0]);
+    let only = sole_body_child.ok_or_else(|| {
+        BindingError::InvalidSoapEnvelope("no SAML element in SOAP Body".to_string())
+    })?;
+    let (only_ns, _, only_local) = doc
+        .element_qname_parts(only)
+        .ok_or_else(|| BindingError::InvalidSoapEnvelope("invalid SOAP Body child".to_string()))?;
+    if only_ns == Some(SOAP11_NS) && only_local == "Fault" {
+        return parse_soap_fault(&doc, only);
+    }
+
+    let body_xml = doc.node_to_xml(only);
 
     Ok(SoapUnwrapped {
         body_xml,
@@ -226,8 +213,8 @@ fn parse_soap_fault(
     let mut detail = None;
 
     for child in doc.children_iter(fault_node) {
-        if let Some(elem) = doc.element(child) {
-            match elem.name.local_name.as_ref() {
+        if let Some((_, _, local)) = doc.element_qname_parts(child) {
+            match local {
                 "faultcode" => {
                     faultcode = doc.text_content_deep(child);
                 }

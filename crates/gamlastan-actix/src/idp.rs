@@ -761,11 +761,11 @@ async fn idp_slo(
     let root = doc
         .document_element()
         .ok_or_else(|| SamlActixError::Internal("empty XML document".into()))?;
-    let root_elem = doc
-        .element(root)
+    let (_, _, root_local) = doc
+        .element_qname_parts(root)
         .ok_or_else(|| SamlActixError::Internal("invalid root element".into()))?;
 
-    match root_elem.name.local_name.as_ref() {
+    match root_local {
         "LogoutRequest" => {
             let req_ref = gamlastan::xml::deserialize::parse_saml::<
                 gamlastan::core::protocol::logout::LogoutRequestRef<'_>,

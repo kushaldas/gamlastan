@@ -8,10 +8,8 @@ use std::time::Duration;
 use jiff::Timestamp;
 
 use gamlastan::crypto::keys::loader;
-use gamlastan::crypto::{AlgorithmPolicy, Key, KeysManager};
-use gamlastan::metadata::{
-    CachedMetadata, EntityDescriptor, MetadataCache, MetadataError, MetadataStore,
-};
+use gamlastan::crypto::{AlgorithmPolicy, Key, KeysManager, SamlVerifier};
+use gamlastan::metadata::{CachedMetadata, EntityDescriptor, MetadataCache, MetadataError};
 
 use crate::error::MdqError;
 use crate::fetch::{MetadataFetcher, ReqwestFetcher};
@@ -40,11 +38,17 @@ pub enum RequiredRole {
 }
 
 /// Federation metadata-signing trust material (zero or more certs).
-#[derive(Debug, Clone)]
+///
+/// Caches a pre-built [`SamlVerifier`] synchronized with `certs` and
+/// `algorithm_policy` so signature verification never clones the full
+/// `KeysManager` (all parsed verification keys and X.509 DER buffers) on every
+/// MDQ fetch.
+#[derive(Clone)]
 pub(crate) struct Trust {
     certs: KeysManager,
     has_certs: bool,
     algorithm_policy: AlgorithmPolicy,
+    verifier: Option<SamlVerifier>,
 }
 
 impl Trust {
@@ -53,6 +57,7 @@ impl Trust {
             certs: KeysManager::new(),
             has_certs: false,
             algorithm_policy: AlgorithmPolicy::default(),
+            verifier: None,
         }
     }
 
@@ -60,12 +65,31 @@ impl Trust {
         self.has_certs
     }
 
-    pub(crate) fn keys(&self) -> &KeysManager {
-        &self.certs
+    /// Return the pre-built verifier when at least one signing certificate is
+    /// configured, or `None` when verification is unconfigured.
+    pub(crate) fn verifier(&self) -> Option<&SamlVerifier> {
+        self.verifier.as_ref()
     }
 
-    pub(crate) fn algorithm_policy(&self) -> &AlgorithmPolicy {
-        &self.algorithm_policy
+    /// Rebuild the cached [`SamlVerifier`] whenever certificates or the
+    /// algorithm policy change so hot verification calls can borrow `&self.verifier`
+    /// without cloning `KeysManager`.
+    fn rebuild_verifier(&mut self) {
+        if self.has_certs {
+            self.verifier = Some(
+                SamlVerifier::new(self.certs.clone())
+                    .with_algorithm_policy(self.algorithm_policy.clone()),
+            );
+        } else {
+            self.verifier = None;
+        }
+    }
+
+    /// Update the accepted signature/digest algorithm policy and synchronize
+    /// the cached verifier so subsequent fetches enforce the new policy.
+    fn set_algorithm_policy(&mut self, policy: AlgorithmPolicy) {
+        self.algorithm_policy = policy;
+        self.rebuild_verifier();
     }
 
     fn add_key(&mut self, key: Key) {
@@ -74,6 +98,7 @@ impl Trust {
         }
         self.certs.add_key(key);
         self.has_certs = true;
+        self.rebuild_verifier();
     }
 
     fn add_pem(&mut self, pem: &[u8]) -> Result<(), MdqError> {
@@ -93,10 +118,13 @@ impl Trust {
 type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
 /// State for a static (single-entity) client backed by a file or URL.
+///
+/// The loaded entity is stored inside an [`Arc<CachedMetadata>`] snapshot so
+/// [`MdqClient::get_shared`] serves warm static reads in O(1) without cloning
+/// the descriptor tree on every request.
 struct StaticState {
     entity_id: String,
-    metadata: Option<EntityDescriptor>,
-    valid_until: Option<Timestamp>,
+    metadata: Option<Arc<CachedMetadata>>,
     /// Set only for URL-backed static metadata not yet loaded (lazy retry).
     source_url: Option<String>,
     retry_after: Timestamp,
@@ -245,7 +273,7 @@ impl<F: MetadataFetcher> MdqClient<F> {
             "algorithm policy must be configured before converting an MDQ client to static mode"
         );
         self.clear_cache();
-        self.trust.algorithm_policy = policy;
+        self.trust.set_algorithm_policy(policy);
         self
     }
 
@@ -299,20 +327,26 @@ impl<F: MetadataFetcher> MdqClient<F> {
         let entity_id = entity_id.into();
         let xml = std::fs::read_to_string(path).map_err(|e| MdqError::Io(e.to_string()))?;
         self.maybe_warn_unverified();
+        let now = (self.clock)();
         let resolved = parse_verify_select(
             &xml,
             &entity_id,
             &self.trust,
             self.required_role,
             self.allow_unverified,
-            (self.clock)(),
+            now,
         )?;
+        let snapshot = Arc::new(CachedMetadata::new(
+            resolved.entity,
+            now,
+            resolved.cache_duration,
+            resolved.valid_until,
+        ));
         self.static_state = Some(Arc::new(Mutex::new(StaticState {
             entity_id,
-            metadata: Some(resolved.entity),
-            valid_until: resolved.valid_until,
+            metadata: Some(snapshot),
             source_url: None,
-            retry_after: (self.clock)(),
+            retry_after: now,
             retry_backoff: RETRY_BASE,
         })));
         Ok(self)
@@ -329,12 +363,16 @@ impl<F: MetadataFetcher> MdqClient<F> {
         let url = url.into();
         let entity_id = entity_id.into();
         let state = match self.try_load_static(&url, &entity_id).await {
-            Ok(resolved) => StaticState {
+            Ok((resolved, loaded_at)) => StaticState {
                 entity_id,
-                metadata: Some(resolved.entity),
-                valid_until: resolved.valid_until,
+                metadata: Some(Arc::new(CachedMetadata::new(
+                    resolved.entity,
+                    loaded_at,
+                    resolved.cache_duration,
+                    resolved.valid_until,
+                ))),
                 source_url: Some(url.clone()),
-                retry_after: (self.clock)(),
+                retry_after: loaded_at,
                 retry_backoff: RETRY_BASE,
             },
             Err(e) => {
@@ -345,7 +383,6 @@ impl<F: MetadataFetcher> MdqClient<F> {
                 StaticState {
                     entity_id,
                     metadata: None,
-                    valid_until: None,
                     source_url: Some(url),
                     retry_after,
                     retry_backoff: RETRY_BASE,
@@ -356,15 +393,36 @@ impl<F: MetadataFetcher> MdqClient<F> {
         self
     }
 
-    /// Fetch metadata for `entity_id`.
+    /// Fetch metadata for `entity_id`, returning an owned [`EntityDescriptor`].
     ///
     /// In static mode the `entity_id` argument is ignored (the configured
     /// entity is returned); a differing value is logged.
+    ///
+    /// For high-throughput read-only callers, prefer
+    /// [`get_shared`](Self::get_shared) to avoid deep-cloning the cached
+    /// `EntityDescriptor` on every cache hit.
     pub async fn get(&self, entity_id: &str) -> Result<EntityDescriptor, MdqError> {
+        let cached = self.get_shared(entity_id).await?;
+        Ok(Arc::unwrap_or_clone(cached).metadata)
+    }
+
+    /// Fetch metadata for `entity_id`, returning a shared [`Arc<CachedMetadata>`]
+    /// snapshot without deep-cloning the underlying [`EntityDescriptor`].
+    ///
+    /// Why this exists: SAML entities (especially large IdPs or SPs with dozens
+    /// or hundreds of ACS/SLO endpoints and X.509 certificates) are expensive
+    /// to clone on every request. Returning a shared snapshot makes warm cache
+    /// hits O(1) (one atomic refcount increment) while preserving identical E94
+    /// `validUntil`/`cacheDuration` refresh, expiration, and static-retry
+    /// semantics to [`get`](Self::get).
+    ///
+    /// In static mode the `entity_id` argument is ignored (the configured
+    /// entity is returned); a differing value is logged.
+    pub async fn get_shared(&self, entity_id: &str) -> Result<Arc<CachedMetadata>, MdqError> {
         if let Some(state) = self.static_state.clone() {
-            self.get_static(&state, entity_id).await
+            self.get_static_shared(&state, entity_id).await
         } else {
-            self.get_dynamic(entity_id).await
+            self.get_dynamic_shared(entity_id).await
         }
     }
 
@@ -393,15 +451,21 @@ impl<F: MetadataFetcher> MdqClient<F> {
 
     // ── internals ──────────────────────────────────────────────────────────
 
-    async fn get_dynamic(&self, entity_id: &str) -> Result<EntityDescriptor, MdqError> {
+    /// Dynamic-mode backing implementation for [`Self::get_shared`] and [`Self::get`].
+    ///
+    /// Checks the in-memory `MetadataCache` under a short mutex guard, returns
+    /// an `Arc` clone immediately on a fresh hit, and otherwise fetches,
+    /// verifies, and publishes a single immutable `Arc<CachedMetadata>` snapshot.
+    async fn get_dynamic_shared(&self, entity_id: &str) -> Result<Arc<CachedMetadata>, MdqError> {
         let now = (self.clock)();
 
-        // Cache check — lock is dropped before any await.
+        // Cache check — lock is dropped before any await, and warm hits clone
+        // only the `Arc` pointer instead of deep-cloning `EntityDescriptor`.
         {
             let cache = lock(&self.cache);
-            if let Some(cached) = cache.get(entity_id) {
+            if let Some(cached) = cache.get_shared(entity_id) {
                 if !cached.should_refresh(now) {
-                    return Ok(cached.metadata.clone());
+                    return Ok(cached);
                 }
             }
         }
@@ -421,30 +485,41 @@ impl<F: MetadataFetcher> MdqClient<F> {
         )?;
 
         let cache_duration = resolved.cache_duration.or(Some(self.fallback_ttl));
-        let cached = CachedMetadata::new(
-            resolved.entity.clone(),
+        let cached = Arc::new(CachedMetadata::new(
+            resolved.entity,
             now,
             cache_duration,
             resolved.valid_until,
-        );
+        ));
         {
             let mut cache = lock(&self.cache);
-            cache.put_bounded(entity_id.to_string(), cached, self.max_cache_entries, now);
+            cache.put_bounded_shared(
+                entity_id.to_string(),
+                Arc::clone(&cached),
+                self.max_cache_entries,
+                now,
+            );
         }
-        Ok(resolved.entity)
+        Ok(cached)
     }
 
-    async fn get_static(
+    /// Static-mode backing implementation for [`Self::get_shared`] and [`Self::get`].
+    ///
+    /// Snapshots the cached `Arc<CachedMetadata>` under the mutex so the lock
+    /// is never held across an `.await`, enforces `validUntil` per E94, and
+    /// performs exponential-backoff lazy retries for URL-backed static clients.
+    async fn get_static_shared(
         &self,
         state: &Arc<Mutex<StaticState>>,
         requested: &str,
-    ) -> Result<EntityDescriptor, MdqError> {
+    ) -> Result<Arc<CachedMetadata>, MdqError> {
         // Snapshot under the lock, then release before any await.
-        let (loaded, valid_until, source_url, configured_id, retry_after) = {
+        // Cloning `Option<Arc<CachedMetadata>>` increments a refcount instead
+        // of deep-cloning the static `EntityDescriptor` on every request.
+        let (loaded, source_url, configured_id, retry_after) = {
             let s = lock(state);
             (
                 s.metadata.clone(),
-                s.valid_until,
                 s.source_url.clone(),
                 s.entity_id.clone(),
                 s.retry_after,
@@ -453,17 +528,17 @@ impl<F: MetadataFetcher> MdqClient<F> {
 
         let now = (self.clock)();
 
-        if let Some(meta) = loaded {
-            if is_valid_at(valid_until, now) {
+        if let Some(cached) = loaded {
+            if cached.is_valid(now) {
                 if !requested.is_empty() && requested != configured_id {
                     log::info!(
                         "requested entityID {requested:?} differs from static IdP {configured_id:?}"
                     );
                 }
-                return Ok(meta);
+                return Ok(cached);
             }
             if source_url.is_none() {
-                return Err(expired_metadata_error(valid_until));
+                return Err(expired_metadata_error(cached.valid_until));
             }
         }
 
@@ -478,14 +553,19 @@ impl<F: MetadataFetcher> MdqClient<F> {
         }
 
         match self.try_load_static(&url, &configured_id).await {
-            Ok(resolved) => {
+            Ok((resolved, loaded_at)) => {
+                let snapshot = Arc::new(CachedMetadata::new(
+                    resolved.entity,
+                    loaded_at,
+                    resolved.cache_duration,
+                    resolved.valid_until,
+                ));
                 let mut s = lock(state);
-                s.metadata = Some(resolved.entity.clone());
-                s.valid_until = resolved.valid_until;
+                s.metadata = Some(Arc::clone(&snapshot));
                 s.source_url = Some(url);
                 s.retry_after = now;
                 s.retry_backoff = RETRY_BASE;
-                Ok(resolved.entity)
+                Ok(snapshot)
             }
             Err(e) => {
                 let mut s = lock(state);
@@ -497,18 +577,27 @@ impl<F: MetadataFetcher> MdqClient<F> {
         }
     }
 
-    async fn try_load_static(&self, url: &str, entity_id: &str) -> Result<Resolved, MdqError> {
+    /// Fetch, verify, and select the configured static entity from `url`,
+    /// returning both the resolved descriptor and the clock timestamp at which
+    /// it was validated (for `CachedMetadata::fetched_at`).
+    async fn try_load_static(
+        &self,
+        url: &str,
+        entity_id: &str,
+    ) -> Result<(Resolved, Timestamp), MdqError> {
         let bytes = self.fetcher.fetch(url).await?;
         let xml = std::str::from_utf8(&bytes).map_err(|e| MdqError::NotUtf8(e.to_string()))?;
         self.maybe_warn_unverified();
-        parse_verify_select(
+        let now = (self.clock)();
+        let resolved = parse_verify_select(
             xml,
             entity_id,
             &self.trust,
             self.required_role,
             self.allow_unverified,
-            (self.clock)(),
-        )
+            now,
+        )?;
+        Ok((resolved, now))
     }
 
     fn maybe_warn_unverified(&self) {
@@ -528,13 +617,6 @@ impl<F: MetadataFetcher> MdqClient<F> {
 /// Lock a mutex, recovering the guard even if a previous holder panicked.
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn is_valid_at(valid_until: Option<Timestamp>, now: Timestamp) -> bool {
-    match valid_until {
-        Some(valid_until) => now < valid_until,
-        None => true,
-    }
 }
 
 fn expired_metadata_error(valid_until: Option<Timestamp>) -> MdqError {

@@ -50,3 +50,7 @@ regex = "1.12.4"
 [[bench]]
 name = "saml_pipeline"
 harness = false
+
+[[bench]]
+name = "saml_ops"
+harness = false

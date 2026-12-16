@@ -357,14 +357,14 @@ fn parse_envelope(soap_xml: &[u8]) -> Result<ParsedEcpEnvelope, ProfileError> {
     let root = doc
         .document_element()
         .ok_or_else(|| ProfileError::Other("envelope has no root element".to_string()))?;
-    let root_elem = doc
-        .element(root)
+    let (root_ns, _, root_local) = doc
+        .element_qname_parts(root)
         .ok_or_else(|| ProfileError::Other("invalid root element".to_string()))?;
-    if !root_elem.matches_name_ns(SOAP11_NS, "Envelope") {
+    if root_ns != Some(SOAP11_NS) || root_local != "Envelope" {
         return Err(ProfileError::Other(format!(
             "expected SOAP 1.1 Envelope, got {{{}}}{}",
-            root_elem.name.namespace_uri.as_deref().unwrap_or(""),
-            root_elem.name.local_name
+            root_ns.unwrap_or(""),
+            root_local
         )));
     }
 
@@ -372,12 +372,12 @@ fn parse_envelope(soap_xml: &[u8]) -> Result<ParsedEcpEnvelope, ProfileError> {
     let mut body_count = 0usize;
 
     for child in doc.children_iter(root) {
-        let Some(elem) = doc.element(child) else {
+        let Some((ns, _, local)) = doc.element_qname_parts(child) else {
             continue;
         };
-        if elem.matches_name_ns(SOAP11_NS, "Header") {
+        if ns == Some(SOAP11_NS) && local == "Header" {
             parse_header_blocks(&doc, child, &mut parsed)?;
-        } else if elem.matches_name_ns(SOAP11_NS, "Body") {
+        } else if ns == Some(SOAP11_NS) && local == "Body" {
             body_count += 1;
             if body_count > 1 {
                 return Err(ProfileError::Other(
@@ -390,8 +390,8 @@ fn parse_envelope(soap_xml: &[u8]) -> Result<ParsedEcpEnvelope, ProfileError> {
             // element with the real SAML message hidden after it).
             let mut body_children = 0usize;
             for bc in doc.children_iter(child) {
-                if let Some(bc_elem) = doc.element(bc) {
-                    if bc_elem.matches_name_ns(SOAP11_NS, "Fault") {
+                if let Some((bc_ns, _, bc_local)) = doc.element_qname_parts(bc) {
+                    if bc_ns == Some(SOAP11_NS) && bc_local == "Fault" {
                         let fault = doc.text_content_deep(bc);
                         return Err(ProfileError::Other(format!(
                             "SOAP fault in ECP envelope: {}",
@@ -425,19 +425,19 @@ fn parse_header_blocks(
     parsed: &mut ParsedEcpEnvelope,
 ) -> Result<(), ProfileError> {
     for block in doc.children_iter(header) {
-        let Some(elem) = doc.element(block) else {
+        let Some((ns, _, local)) = doc.element_qname_parts(block) else {
             continue;
         };
-        if elem.matches_name_ns(PAOS_NS, "Request") {
+        if ns == Some(PAOS_NS) && local == "Request" {
             let rcu = doc
                 .get_attribute(block, "responseConsumerURL")
                 .ok_or(ProfileError::MissingPaosHeader)?;
             let message_id = doc.get_attribute(block, "messageID").map(|s| s.to_string());
             parsed.paos_request = Some((rcu.to_string(), message_id));
-        } else if elem.matches_name_ns(PAOS_NS, "Response") {
+        } else if ns == Some(PAOS_NS) && local == "Response" {
             parsed.paos_response_ref_to_message_id =
                 doc.get_attribute(block, "refToMessageID").map(String::from);
-        } else if elem.matches_name_ns(ECP_NS, "Request") {
+        } else if ns == Some(ECP_NS) && local == "Request" {
             let mut h = EcpRequestHeader {
                 provider_name: doc.get_attribute(block, "ProviderName").map(String::from),
                 is_passive: doc
@@ -460,11 +460,11 @@ fn parse_header_blocks(
                 }
             }
             parsed.ecp_request = Some(h);
-        } else if elem.matches_name_ns(ECP_NS, "Response") {
+        } else if ns == Some(ECP_NS) && local == "Response" {
             parsed.ecp_response_acs_url = doc
                 .get_attribute(block, "AssertionConsumerServiceURL")
                 .map(String::from);
-        } else if elem.matches_name_ns(ECP_NS, "RelayState") {
+        } else if ns == Some(ECP_NS) && local == "RelayState" {
             parsed.relay_state = doc.element_text(block).map(|s| s.to_string());
         }
     }

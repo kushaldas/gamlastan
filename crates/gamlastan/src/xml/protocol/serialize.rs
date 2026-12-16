@@ -20,8 +20,9 @@ use crate::core::protocol::request::{AuthnRequest, RequestedAuthnContext, Scopin
 use crate::core::protocol::response::Response;
 use crate::core::protocol::status::{Status, StatusCode};
 
+use crate::xml::assertion::serialize::estimate_assertion_xml_size;
 use crate::xml::error::XmlError;
-use crate::xml::helpers::format_datetime;
+use crate::xml::helpers::{format_datetime_cow, format_u64_buf};
 use crate::xml::serialize::SamlSerialize;
 
 // ── StatusCode ─────────────────────────────────────────────────────────────
@@ -76,24 +77,51 @@ struct RequestStartParams<'a> {
 }
 
 /// Write the opening element for a request type with all common attributes.
+///
+/// Uses a stack-allocated attribute array for the common case (<= 16 attrs)
+/// and stack timestamp formatting to eliminate heap allocations per message.
 fn write_request_start(w: &mut XmlWriter, params: &RequestStartParams<'_>) {
-    let instant_str = format_datetime(params.issue_instant);
-    let mut attrs: Vec<(&str, &str)> = vec![
-        ("xmlns:samlp", SAML_PROTOCOL_NS),
-        ("xmlns:saml", SAML_ASSERTION_NS),
-        ("ID", params.id),
-        ("Version", params.version.as_str()),
-        ("IssueInstant", &instant_str),
-    ];
+    let mut instant_buf = [0u8; 20];
+    let instant_str = format_datetime_cow(params.issue_instant, &mut instant_buf);
+    let mut stack_attrs = [("", ""); 16];
+    let base_count =
+        5 + usize::from(params.destination.is_some()) + usize::from(params.consent.is_some());
+    if base_count + params.extra_attrs.len() <= stack_attrs.len() {
+        stack_attrs[0] = ("xmlns:samlp", SAML_PROTOCOL_NS);
+        stack_attrs[1] = ("xmlns:saml", SAML_ASSERTION_NS);
+        stack_attrs[2] = ("ID", params.id);
+        stack_attrs[3] = ("Version", params.version.as_str());
+        stack_attrs[4] = ("IssueInstant", instant_str.as_ref());
+        let mut len = 5;
+        if let Some(dest) = params.destination {
+            stack_attrs[len] = ("Destination", dest);
+            len += 1;
+        }
+        if let Some(c) = params.consent {
+            stack_attrs[len] = ("Consent", c);
+            len += 1;
+        }
+        for &(k, v) in params.extra_attrs {
+            stack_attrs[len] = (k, v);
+            len += 1;
+        }
+        w.start_element(params.element_name, &stack_attrs[..len]);
+        return;
+    }
+
+    let mut attrs: Vec<(&str, &str)> = Vec::with_capacity(base_count + params.extra_attrs.len());
+    attrs.push(("xmlns:samlp", SAML_PROTOCOL_NS));
+    attrs.push(("xmlns:saml", SAML_ASSERTION_NS));
+    attrs.push(("ID", params.id));
+    attrs.push(("Version", params.version.as_str()));
+    attrs.push(("IssueInstant", instant_str.as_ref()));
     if let Some(dest) = params.destination {
         attrs.push(("Destination", dest));
     }
     if let Some(c) = params.consent {
         attrs.push(("Consent", c));
     }
-    for (k, v) in params.extra_attrs {
-        attrs.push((k, v));
-    }
+    attrs.extend_from_slice(params.extra_attrs);
     w.start_element(params.element_name, &attrs);
 }
 
@@ -132,13 +160,17 @@ impl SamlSerialize for RequestedAuthnContext {
 
 impl SamlSerialize for Scoping {
     fn to_xml(&self, w: &mut XmlWriter) -> Result<(), XmlError> {
-        let proxy_count_str;
-        let mut attrs: Vec<(&str, &str)> = Vec::new();
+        let mut count_buf = [0u8; 20];
+        let mut attrs = [("", ""); 1];
+        let mut len = 0;
         if let Some(count) = self.proxy_count {
-            proxy_count_str = count.to_string();
-            attrs.push(("ProxyCount", &proxy_count_str));
+            attrs[len] = (
+                "ProxyCount",
+                format_u64_buf(u64::from(count), &mut count_buf),
+            );
+            len += 1;
         }
-        w.start_element("samlp:Scoping", &attrs);
+        w.start_element("samlp:Scoping", &attrs[..len]);
 
         // IDPList
         if !self.idp_list.is_empty() {
@@ -165,31 +197,44 @@ impl SamlSerialize for Scoping {
 
 impl SamlSerialize for AuthnRequest {
     fn to_xml(&self, w: &mut XmlWriter) -> Result<(), XmlError> {
-        let mut extra_attrs: Vec<(&str, String)> = Vec::new();
+        let mut acs_idx_buf = [0u8; 20];
+        let mut attr_idx_buf = [0u8; 20];
+        let mut extra_attrs = [("", ""); 7];
+        let mut len = 0;
         if let Some(fa) = self.force_authn {
-            extra_attrs.push(("ForceAuthn", fa.to_string()));
+            extra_attrs[len] = ("ForceAuthn", if fa { "true" } else { "false" });
+            len += 1;
         }
         if let Some(ip) = self.is_passive {
-            extra_attrs.push(("IsPassive", ip.to_string()));
+            extra_attrs[len] = ("IsPassive", if ip { "true" } else { "false" });
+            len += 1;
         }
         if let Some(idx) = self.assertion_consumer_service_index {
-            extra_attrs.push(("AssertionConsumerServiceIndex", idx.to_string()));
+            extra_attrs[len] = (
+                "AssertionConsumerServiceIndex",
+                format_u64_buf(u64::from(idx), &mut acs_idx_buf),
+            );
+            len += 1;
         }
         if let Some(ref url) = self.assertion_consumer_service_url {
-            extra_attrs.push(("AssertionConsumerServiceURL", url.clone()));
+            extra_attrs[len] = ("AssertionConsumerServiceURL", url.as_str());
+            len += 1;
         }
         if let Some(ref pb) = self.protocol_binding {
-            extra_attrs.push(("ProtocolBinding", pb.clone()));
+            extra_attrs[len] = ("ProtocolBinding", pb.as_str());
+            len += 1;
         }
         if let Some(idx) = self.attribute_consuming_service_index {
-            extra_attrs.push(("AttributeConsumingServiceIndex", idx.to_string()));
+            extra_attrs[len] = (
+                "AttributeConsumingServiceIndex",
+                format_u64_buf(u64::from(idx), &mut attr_idx_buf),
+            );
+            len += 1;
         }
         if let Some(ref pn) = self.provider_name {
-            extra_attrs.push(("ProviderName", pn.clone()));
+            extra_attrs[len] = ("ProviderName", pn.as_str());
+            len += 1;
         }
-
-        let extra_refs: Vec<(&str, &str)> =
-            extra_attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
         write_request_start(
             w,
@@ -200,7 +245,7 @@ impl SamlSerialize for AuthnRequest {
                 issue_instant: &self.base.issue_instant,
                 destination: self.base.destination.as_deref(),
                 consent: self.base.consent.as_deref(),
-                extra_attrs: &extra_refs,
+                extra_attrs: &extra_attrs[..len],
             },
         );
 
@@ -238,9 +283,11 @@ impl SamlSerialize for AuthnRequest {
 
 impl SamlSerialize for Response {
     fn to_xml(&self, w: &mut XmlWriter) -> Result<(), XmlError> {
-        let mut extra_attrs: Vec<(&str, &str)> = Vec::new();
+        let mut extra_attrs = [("", ""); 1];
+        let mut len = 0;
         if let Some(ref irt) = self.base.in_response_to {
-            extra_attrs.push(("InResponseTo", irt));
+            extra_attrs[len] = ("InResponseTo", irt.as_str());
+            len += 1;
         }
 
         write_request_start(
@@ -252,7 +299,7 @@ impl SamlSerialize for Response {
                 issue_instant: &self.base.issue_instant,
                 destination: self.base.destination.as_deref(),
                 consent: self.base.consent.as_deref(),
-                extra_attrs: &extra_attrs,
+                extra_attrs: &extra_attrs[..len],
             },
         );
 
@@ -272,22 +319,53 @@ impl SamlSerialize for Response {
         w.end_element("samlp:Response");
         Ok(())
     }
+
+    fn to_xml_string(&self) -> Result<String, XmlError> {
+        let mut writer = XmlWriter::with_capacity(estimate_response_xml_size(self));
+        self.to_xml(&mut writer)?;
+        Ok(writer.into_string())
+    }
+
+    fn to_xml_document(&self) -> Result<String, XmlError> {
+        let mut writer = XmlWriter::with_capacity(estimate_response_xml_size(self) + 48);
+        writer.write_declaration();
+        self.to_xml(&mut writer)?;
+        Ok(writer.into_string())
+    }
+}
+
+/// Estimate the serialized XML byte length of a `Response` so `XmlWriter`
+/// avoids repeated doubling reallocations on large multi-attribute responses.
+fn estimate_response_xml_size(response: &Response) -> usize {
+    let mut size = 768;
+    for assertion in &response.assertions {
+        size += estimate_assertion_xml_size(assertion);
+    }
+    for enc in &response.encrypted_assertions {
+        size += enc.raw.len();
+    }
+    size
 }
 
 // ── LogoutRequest ───────────────────────────────────────────────────────────
 
 impl SamlSerialize for LogoutRequest {
     fn to_xml(&self, w: &mut XmlWriter) -> Result<(), XmlError> {
-        let mut extra_attrs: Vec<(&str, String)> = Vec::new();
-        if let Some(ref nooa) = self.not_on_or_after {
-            extra_attrs.push(("NotOnOrAfter", format_datetime(nooa)));
+        let mut nooa_buf = [0u8; 20];
+        let nooa_str = self
+            .not_on_or_after
+            .as_ref()
+            .map(|t| format_datetime_cow(t, &mut nooa_buf));
+        let mut extra_attrs = [("", ""); 2];
+        let mut len = 0;
+        if let Some(ref nooa) = nooa_str {
+            extra_attrs[len] = ("NotOnOrAfter", nooa.as_ref());
+            len += 1;
         }
         if let Some(ref reason) = self.reason {
-            extra_attrs.push(("Reason", reason.clone()));
+            extra_attrs[len] = ("Reason", reason.as_str());
+            len += 1;
         }
-
-        let extra_refs: Vec<(&str, &str)> =
-            extra_attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
         write_request_start(
             w,
@@ -298,7 +376,7 @@ impl SamlSerialize for LogoutRequest {
                 issue_instant: &self.issue_instant,
                 destination: self.destination.as_deref(),
                 consent: self.consent.as_deref(),
-                extra_attrs: &extra_refs,
+                extra_attrs: &extra_attrs[..len],
             },
         );
 

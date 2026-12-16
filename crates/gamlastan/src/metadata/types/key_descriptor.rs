@@ -221,29 +221,52 @@ fn x509_certificates_der_from_key_info(key_info_xml: &str) -> Vec<Vec<u8>> {
         Err(_) => return x509_certificates_der_from_fragment(key_info_xml),
     };
     let mut out = Vec::new();
-    for node in doc.descendants(doc.root()) {
-        let Some(elem) = doc.element(node) else {
-            continue;
+    // Walk compact nodes linearly when available (no Vec<NodeId> allocation and
+    // no view_cache materialization).
+    let mut visit = |node: uppsala::NodeId| {
+        let Some((ns, _, local)) = doc.element_qname_parts(node) else {
+            return;
         };
-        if &*elem.name.local_name != "X509Certificate" {
-            continue;
+        if local != "X509Certificate" {
+            return;
         }
         // (a) Reject explicit foreign-namespace lookalikes.
-        if !is_xmldsig_or_unqualified(elem.name.namespace_uri.as_deref()) {
-            continue;
+        if !is_xmldsig_or_unqualified(ns) {
+            return;
         }
         // (b) Require an <X509Data> ancestor (XMLDSig structure).
         if !has_x509data_ancestor(&doc, node) {
-            continue;
+            return;
         }
-        // Certificate base64 is often pretty-printed across lines; strip all
-        // ASCII whitespace before decoding.
-        let b64: String = doc.text_content_deep(node).split_whitespace().collect();
-        if b64.is_empty() {
-            continue;
-        }
-        if let Ok(der) = X509_BASE64.decode(&b64) {
+        // Certificate base64 is often pretty-printed across lines; decode
+        // directly when there is no whitespace, otherwise strip whitespace.
+        let text = doc.text_content_deep(node);
+        let decoded = if text
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || !b.is_ascii())
+        {
+            let b64: String = text.split_whitespace().collect();
+            if b64.is_empty() {
+                return;
+            }
+            X509_BASE64.decode(&b64)
+        } else {
+            if text.is_empty() {
+                return;
+            }
+            X509_BASE64.decode(text.as_bytes())
+        };
+        if let Ok(der) = decoded {
             out.push(der);
+        }
+    };
+    if let Some((start, end)) = doc.compact_subtree_range(doc.root()) {
+        for idx in start..end {
+            visit(uppsala::NodeId::new(idx));
+        }
+    } else {
+        for node in doc.descendants(doc.root()) {
+            visit(node);
         }
     }
     out
@@ -254,10 +277,8 @@ fn x509_certificates_der_from_key_info(key_info_xml: &str) -> Vec<Vec<u8>> {
 fn has_x509data_ancestor(doc: &uppsala::Document<'_>, node: uppsala::NodeId) -> bool {
     let mut current = doc.parent(node);
     while let Some(parent) = current {
-        if let Some(elem) = doc.element(parent) {
-            if &*elem.name.local_name == "X509Data"
-                && is_xmldsig_or_unqualified(elem.name.namespace_uri.as_deref())
-            {
+        if let Some((ns, _, local)) = doc.element_qname_parts(parent) {
+            if local == "X509Data" && is_xmldsig_or_unqualified(ns) {
                 return true;
             }
         }

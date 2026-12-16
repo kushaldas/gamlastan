@@ -212,13 +212,12 @@ fn collect_attribute_values<'a>(
     out: &mut Vec<String>,
 ) {
     for child in doc.children_iter(node) {
-        if let Some(elem) = doc.element(child) {
-            let is_attribute = elem.name.local_name.as_ref() == "Attribute"
-                && elem.name.namespace_uri.as_deref() == Some(constants::NS_SAML_ASSERTION);
+        if let Some((ns, _, local)) = doc.element_qname_parts(child) {
+            let is_attribute = local == "Attribute" && ns == Some(constants::NS_SAML_ASSERTION);
             if is_attribute && doc.get_attribute(child, "Name") == Some(attribute_name) {
                 for value_node in doc.children_iter(child) {
-                    if let Some(value_elem) = doc.element(value_node) {
-                        if value_elem.name.local_name.as_ref() == "AttributeValue" {
+                    if let Some((_, _, value_local)) = doc.element_qname_parts(value_node) {
+                        if value_local == "AttributeValue" {
                             // Deep gather (not first-text-node) so a comment or
                             // CDATA cannot truncate the value below what the
                             // metadata signature covers.

@@ -689,8 +689,21 @@ fn insert_signature_after_issuer(
     let doc = crate::xml::parse_secure(xml)
         .map_err(|e| ProfileError::Other(format!("cannot parse XML to place signature: {e}")))?;
 
-    let elem = doc
-        .get_elements_by_tag_name_ns(namespace_uri, local_name)
+    // Locate the target element with a compact-DOM scan so we never
+    // materialize `NodeData` caches across unrelated payload elements.
+    let root = doc
+        .document_element()
+        .ok_or_else(|| ProfileError::Other("cannot place signature: missing XML root".into()))?;
+    let mut candidates = Vec::new();
+    doc.scan_descendants_matching(
+        root,
+        2,
+        Some(namespace_uri),
+        local_name,
+        usize::MAX,
+        &mut candidates,
+    );
+    let elem = candidates
         .into_iter()
         .find(|&n| doc.get_attribute(n, "ID") == Some(reference_id))
         .ok_or_else(|| {
@@ -713,12 +726,12 @@ fn insert_signature_after_issuer(
         .ok_or_else(|| ProfileError::Other("Issuer node has no source range".to_string()))?
         .end;
 
-    Ok(format!(
-        "{}{}{}",
-        &xml[..insert_at],
-        sig_template,
-        &xml[insert_at..]
-    ))
+    // Pre-size to exact final length so splicing performs one allocation.
+    let mut spliced = String::with_capacity(xml.len() + sig_template.len());
+    spliced.push_str(&xml[..insert_at]);
+    spliced.push_str(sig_template);
+    spliced.push_str(&xml[insert_at..]);
+    Ok(spliced)
 }
 
 /// Sign a serialized SAML `Response`, optionally signing the assertion, the
@@ -777,7 +790,7 @@ pub fn sign_response_xml_with(
     let digest_method = algorithms
         .digest
         .map_or(DIGEST_METHOD_SHA256, DigestMethod::uri);
-    let mut xml = response_xml.to_string();
+    let mut owned_xml: Option<String> = None;
 
     if sign_assertions {
         let assertion_id = assertion_id.ok_or_else(|| {
@@ -789,14 +802,14 @@ pub fn sign_response_xml_with(
             signature_method,
             digest_method,
         );
-        xml = insert_signature_after_issuer(
-            &xml,
+        let spliced = insert_signature_after_issuer(
+            owned_xml.as_deref().unwrap_or(response_xml),
             namespace::SAML_ASSERTION_NS,
             "Assertion",
             assertion_id,
             &sig,
         )?;
-        xml = signer.sign_enveloped(&xml)?;
+        owned_xml = Some(signer.sign_enveloped_owned(spliced)?);
     }
 
     if sign_responses {
@@ -806,17 +819,17 @@ pub fn sign_response_xml_with(
             signature_method,
             digest_method,
         );
-        xml = insert_signature_after_issuer(
-            &xml,
+        let spliced = insert_signature_after_issuer(
+            owned_xml.as_deref().unwrap_or(response_xml),
             namespace::SAML_PROTOCOL_NS,
             "Response",
             response_id,
             &sig,
         )?;
-        xml = signer.sign_enveloped(&xml)?;
+        owned_xml = Some(signer.sign_enveloped_owned(spliced)?);
     }
 
-    Ok(xml)
+    Ok(owned_xml.unwrap_or_else(|| response_xml.to_string()))
 }
 
 /// Build an SP-solicited `Response` (via [`create_response`]) and return it as
@@ -976,9 +989,19 @@ fn contains_xml_signature(xml: &str) -> Result<bool, ProfileError> {
             "cannot parse the request to look for a signature: {e}"
         ))
     })?;
-    Ok(!doc
-        .get_elements_by_tag_name_ns(namespace::XMLDSIG_NS, "Signature")
-        .is_empty())
+    let Some(root) = doc.document_element() else {
+        return Ok(false);
+    };
+    let mut matches = Vec::with_capacity(1);
+    doc.scan_descendants_matching(
+        root,
+        2,
+        Some(namespace::XMLDSIG_NS),
+        "Signature",
+        1,
+        &mut matches,
+    );
+    Ok(!matches.is_empty())
 }
 
 /// Whether a verified reference `uri` covers the object with `id`: a `#id`

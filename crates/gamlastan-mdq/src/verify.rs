@@ -5,17 +5,26 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 
-use gamlastan::core::namespace::SAML_METADATA_NS;
-use gamlastan::crypto::{SamlVerifier, VerifyResult};
-use gamlastan::metadata::{
-    EntitiesDescriptorRef, EntityDescriptor, EntityDescriptorRef, MetadataChildRef, MetadataError,
-    MetadataSigningProfile,
-};
-use gamlastan::xml::{parse_saml, XmlError};
+use gamlastan::core::namespace::{SAML_METADATA_NS, XMLDSIG_NS};
+use gamlastan::crypto::VerifyResult;
+use gamlastan::metadata::{EntityDescriptor, EntityDescriptorRef, MetadataError};
+use gamlastan::xml::helpers::parse_datetime;
+use gamlastan::xml::uppsala::{Document, NodeId};
+use gamlastan::xml::{parse_saml, SamlDeserialize, XmlError};
 
 use crate::client::{RequiredRole, Trust};
 use crate::error::MdqError;
 use crate::transform::parse_xs_duration;
+
+/// Payload size threshold above which `verify_enveloped(xml)` is preferred
+/// over `verify_enveloped_document(&doc)`.
+///
+/// Why 64 KiB: single-entity MDQ responses are typically 2–30 KiB, where
+/// verifying the already-parsed compact DOM avoids a second parse. Large
+/// federation aggregates (1 MB–95 MB such as eduGAIN) benefit substantially
+/// from `bergshamra`'s multi-core streaming C14N + pipelined SHA-256 fast path
+/// inside `verify_enveloped(xml)`.
+const STREAMING_VERIFY_THRESHOLD_BYTES: usize = 64 * 1024;
 
 /// An entity selected from an aggregate, paired with the cache hints
 /// accumulated from the enclosing `EntitiesDescriptor` layers.
@@ -45,30 +54,43 @@ pub(crate) fn parse_verify_select(
     let doc = gamlastan::xml::parse_secure_metadata(xml)
         .map_err(|e| MdqError::Parse(XmlError::ParseError(e)))?;
     let root = doc.document_element().ok_or(XmlError::EmptyDocument)?;
-    let elem = doc.element(root).ok_or(XmlError::NotAnElement)?;
+    let (root_ns, _, root_local) = doc
+        .element_qname_parts(root)
+        .ok_or(XmlError::NotAnElement)?;
 
-    if elem.matches_name_ns(SAML_METADATA_NS, "EntityDescriptor") {
+    if root_ns == Some(SAML_METADATA_NS) && root_local == "EntityDescriptor" {
         let ed_ref = parse_saml::<EntityDescriptorRef<'_>>(&doc)?;
         verify_if_configured(
             trust,
             xml,
+            &doc,
             ed_ref.has_signature,
             ed_ref.id,
             allow_unverified,
         )?;
         let entity = ed_ref.to_owned();
         finish(entity, requested_entity_id, required_role, None, None, now)
-    } else if elem.matches_name_ns(SAML_METADATA_NS, "EntitiesDescriptor") {
-        let es_ref = parse_saml::<EntitiesDescriptorRef<'_>>(&doc)?;
-        verify_if_configured(
-            trust,
-            xml,
-            es_ref.has_signature,
-            es_ref.id,
-            allow_unverified,
-        )?;
+    } else if root_ns == Some(SAML_METADATA_NS) && root_local == "EntitiesDescriptor" {
+        // Inspect only the aggregate root's ID and direct `<ds:Signature>`
+        // presence before verifying, then walk the compact DOM skeleton to
+        // locate `requested_entity_id` and deserialize *only* that single
+        // matching `EntityDescriptor` instead of all ~10,000 entities in a
+        // federation aggregate like eduGAIN.
+        let md_ns_id = doc
+            .resolve_namespace_id(SAML_METADATA_NS)
+            .ok_or(MdqError::UnexpectedRoot)?;
+        let has_signature = doc.resolve_namespace_id(XMLDSIG_NS).is_some_and(|dsig_ns| {
+            doc.children_iter(root).any(|child| {
+                matches!(
+                    doc.element_ns_id_and_local(child),
+                    Some((ns, _, "Signature")) if ns == dsig_ns
+                )
+            })
+        });
+        let root_id = doc.get_attribute(root, "ID");
+        verify_if_configured(trust, xml, &doc, has_signature, root_id, allow_unverified)?;
         let (entity, agg_cache_duration, agg_valid_until) =
-            select_entity(&es_ref, requested_entity_id, None, None)?
+            select_entity_in_doc(&doc, root, md_ns_id, requested_entity_id, None, None)?
                 .ok_or_else(|| MdqError::EntityNotFound(requested_entity_id.to_string()))?;
         finish(
             entity,
@@ -83,30 +105,57 @@ pub(crate) fn parse_verify_select(
     }
 }
 
-fn select_entity(
-    entities: &EntitiesDescriptorRef<'_>,
+/// Walk nested `md:EntitiesDescriptor` elements in `doc` using zero-materialization
+/// compact-DOM accessors, accumulating inherited `cacheDuration` and `validUntil`
+/// hints per SAML Metadata Errata E76, and deserialize only the matching
+/// `md:EntityDescriptor`.
+///
+/// Why this avoids `parse_saml::<EntitiesDescriptorRef>`: full aggregate
+/// deserialization allocates borrowed role/endpoint/certificate vectors for
+/// every entity in a federation feed (e.g. ~10,000 entities in eduGAIN), even
+/// though MDQ only needs one `requested_entity_id`.
+fn select_entity_in_doc(
+    doc: &Document<'_>,
+    entities_node: NodeId,
+    md_ns_id: u16,
     requested_entity_id: &str,
     inherited_cache_duration: Option<Duration>,
     inherited_valid_until: Option<Timestamp>,
 ) -> Result<Option<SelectedEntity>, MdqError> {
-    let aggregate_cache_duration = combine_duration(
-        inherited_cache_duration,
-        entities.cache_duration.map(parse_xs_duration).transpose()?,
-    );
-    let aggregate_valid_until = combine_valid_until(inherited_valid_until, entities.valid_until);
+    let node_cache_duration = doc
+        .get_attribute(entities_node, "cacheDuration")
+        .map(parse_xs_duration)
+        .transpose()?;
+    let node_valid_until = doc
+        .get_attribute(entities_node, "validUntil")
+        .map(parse_datetime)
+        .transpose()?;
+    let aggregate_cache_duration = combine_duration(inherited_cache_duration, node_cache_duration);
+    let aggregate_valid_until = combine_valid_until(inherited_valid_until, node_valid_until);
 
-    for child in &entities.children {
-        match child {
-            MetadataChildRef::Entity(entity) if entity.entity_id == requested_entity_id => {
-                return Ok(Some((
-                    entity.as_ref().to_owned(),
-                    aggregate_cache_duration,
-                    aggregate_valid_until,
-                )));
+    for child in doc.children_iter(entities_node) {
+        let Some((ns_id, _, local)) = doc.element_ns_id_and_local(child) else {
+            continue;
+        };
+        if ns_id != md_ns_id {
+            continue;
+        }
+        match local {
+            "EntityDescriptor" => {
+                if doc.get_attribute(child, "entityID") == Some(requested_entity_id) {
+                    let ed_ref = EntityDescriptorRef::from_xml(doc, child)?;
+                    return Ok(Some((
+                        ed_ref.to_owned(),
+                        aggregate_cache_duration,
+                        aggregate_valid_until,
+                    )));
+                }
             }
-            MetadataChildRef::Entities(nested) => {
-                if let Some(found) = select_entity(
-                    nested,
+            "EntitiesDescriptor" => {
+                if let Some(found) = select_entity_in_doc(
+                    doc,
+                    child,
+                    md_ns_id,
                     requested_entity_id,
                     aggregate_cache_duration,
                     aggregate_valid_until,
@@ -114,7 +163,7 @@ fn select_entity(
                     return Ok(Some(found));
                 }
             }
-            MetadataChildRef::Entity(_) => {}
+            _ => {}
         }
     }
 
@@ -203,16 +252,17 @@ fn role_ok(entity: &EntityDescriptor, role: RequiredRole) -> bool {
 fn verify_if_configured(
     trust: &Trust,
     xml: &str,
+    doc: &Document<'_>,
     has_signature: bool,
     signed_id: Option<&str>,
     allow_unverified: bool,
 ) -> Result<(), MdqError> {
-    if !trust.has_certs() {
+    let Some(verifier) = trust.verifier() else {
         if allow_unverified {
             return Ok(());
         }
         return Err(MdqError::VerificationNotConfigured);
-    }
+    };
     if !has_signature {
         return Err(MdqError::Unsigned);
     }
@@ -220,14 +270,17 @@ fn verify_if_configured(
         MdqError::SignatureInvalid("signed element has no ID attribute".to_string())
     })?;
 
-    MetadataSigningProfile::validate_signature_profile(xml, id)?;
-
-    let verifier = SamlVerifier::new(trust.keys().clone())
-        .with_algorithm_policy(trust.algorithm_policy().clone());
-    let references = match verifier
-        .verify_enveloped(xml)
-        .map_err(|e| MdqError::SignatureInvalid(e.to_string()))?
-    {
+    // `SamlVerifier` enforces E91 `<ds:Object>` rejection, algorithm policy,
+    // and transform policy before any cryptographic check, and the
+    // `reference_uri_covers` binding check below cryptographically binds the
+    // verified reference to `id` (making a redundant full-document substring
+    // scan unnecessary on 95 MB federation aggregates).
+    let verify_result = if xml.len() >= STREAMING_VERIFY_THRESHOLD_BYTES {
+        verifier.verify_enveloped(xml)
+    } else {
+        verifier.verify_enveloped_document(doc)
+    };
+    let references = match verify_result.map_err(|e| MdqError::SignatureInvalid(e.to_string()))? {
         VerifyResult::Valid { references, .. } => references,
         VerifyResult::Invalid { reason } => return Err(MdqError::SignatureInvalid(reason)),
     };

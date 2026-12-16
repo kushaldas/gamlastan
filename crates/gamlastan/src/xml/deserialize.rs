@@ -3,7 +3,9 @@
 // The SamlDeserialize trait provides zero-copy deserialization from an
 // uppsala Document into borrowed SAML types (FooRef<'a>).
 
-use uppsala::{Document, NodeId, NodeKind};
+use std::collections::HashSet;
+
+use uppsala::{Document, NodeId, NodeKindTag};
 
 use crate::xml::error::XmlError;
 
@@ -208,19 +210,35 @@ pub fn parse_secure_metadata(xml: &str) -> Result<Document<'_>, uppsala::XmlErro
     Ok(doc)
 }
 
+/// Crate-internal entry point for split-text checking on an already-parsed
+/// document (used by `SamlVerifier::verify_*_enveloped_document`).
+pub(crate) fn check_split_metadata_text(doc: &Document<'_>) -> Result<(), uppsala::XmlError> {
+    reject_split_metadata_text(doc)
+}
+
 /// Reject comments or processing instructions embedded between meaningful text
 /// nodes in the same metadata element.
 ///
 /// Structural comments remain valid, while split value text is rejected to
 /// prevent consumers from observing only the first text node of signed data.
+///
+/// Zero-materialization and O(1) when the document has no comments or PIs.
+/// When comments or PIs are present, scans in strictly O(N) time without
+/// populating `uppsala`'s view cache or allocating per-node child vectors.
 fn reject_split_metadata_text(doc: &Document<'_>) -> Result<(), uppsala::XmlError> {
-    for parent in doc.descendants(doc.root()) {
+    if !doc.has_any_misc_kind(true, true, false) {
+        return Ok(());
+    }
+
+    let check_parent = |parent: NodeId| -> Result<(), uppsala::XmlError> {
         let mut saw_meaningful_text = false;
         let mut separator_after_text = false;
-        for child in doc.children(parent) {
-            match doc.node_kind(child) {
-                Some(NodeKind::Text(value) | NodeKind::CData(value))
-                    if !value.trim().is_empty() =>
+        for child in doc.children_iter(parent) {
+            match doc.node_kind_tag_of(child) {
+                Some(NodeKindTag::Text | NodeKindTag::CData)
+                    if doc
+                        .text_content(child)
+                        .is_some_and(|value| !value.trim().is_empty()) =>
                 {
                     if separator_after_text {
                         return Err(uppsala::XmlError::well_formedness(
@@ -231,7 +249,7 @@ fn reject_split_metadata_text(doc: &Document<'_>) -> Result<(), uppsala::XmlErro
                     }
                     saw_meaningful_text = true;
                 }
-                Some(NodeKind::Comment(_) | NodeKind::ProcessingInstruction(_))
+                Some(NodeKindTag::Comment | NodeKindTag::ProcessingInstruction)
                     if saw_meaningful_text =>
                 {
                     separator_after_text = true;
@@ -239,8 +257,69 @@ fn reject_split_metadata_text(doc: &Document<'_>) -> Result<(), uppsala::XmlErro
                 _ => {}
             }
         }
+        Ok(())
+    };
+
+    // Fast path for pre-order contiguous compact trees: scan the flat node
+    // array once and only inspect the parent of actual Comment/PI nodes,
+    // deduplicating parents so worst-case work stays strictly O(N).
+    if let Some((start, end)) = doc.compact_subtree_range(doc.root()) {
+        let mut last_parent: Option<NodeId> = None;
+        let mut checked_parents: Option<HashSet<NodeId>> = None;
+        for idx in start..end {
+            let id = NodeId::new(idx);
+            if matches!(
+                doc.node_kind_tag_of(id),
+                Some(NodeKindTag::Comment | NodeKindTag::ProcessingInstruction)
+            ) {
+                let Some(parent) = doc.parent(id) else {
+                    continue;
+                };
+                if last_parent == Some(parent) {
+                    continue;
+                }
+                if let Some(prev) = last_parent {
+                    let set = checked_parents.get_or_insert_with(|| {
+                        let mut s = HashSet::new();
+                        s.insert(prev);
+                        s
+                    });
+                    if !set.insert(parent) {
+                        continue;
+                    }
+                }
+                last_parent = Some(parent);
+                check_parent(parent)?;
+            }
+        }
+        return Ok(());
     }
-    Ok(())
+
+    // Generic iterative pre-order walk for non-compact documents (zero Vec allocs).
+    let root = doc.root();
+    let mut cur = root;
+    loop {
+        if doc.first_child(cur).is_some() {
+            check_parent(cur)?;
+        }
+        if let Some(fc) = doc.first_child(cur) {
+            cur = fc;
+            continue;
+        }
+        loop {
+            if cur == root {
+                return Ok(());
+            }
+            if let Some(sib) = doc.next_sibling(cur) {
+                cur = sib;
+                break;
+            }
+            match doc.parent(cur) {
+                Some(p) => cur = p,
+                None => return Ok(()),
+            }
+        }
+    }
 }
 
 /// Parse XML with an explicit secure parse policy.
@@ -261,43 +340,74 @@ pub fn parse_secure_with_config<'a>(
 
 /// Post-parse rejection of comment, processing-instruction, and CDATA nodes.
 ///
-/// uppsala has no parser-level flag for these, so we walk the built DOM once and
-/// fail closed if a disallowed node is present anywhere (prolog, element
-/// content, or epilog). This is the choke point that closes the
-/// text-truncation bypass: a document carrying a comment or CDATA section — both
-/// of which split an element's text into multiple nodes while canonicalizing to
-/// the same signed bytes — is refused before any field text is extracted.
+/// Uses `uppsala::Document::has_any_misc_kind` for an O(1) bitmask fast path on
+/// compact parsed trees, avoiding any tree walk or view-cache materialization on
+/// valid documents. Only when a disallowed node is present do we scan in
+/// document order to report the exact error variant.
 fn reject_forbidden_nodes(
     doc: &Document<'_>,
     config: &SecureParseConfig,
 ) -> Result<(), uppsala::XmlError> {
-    for id in doc.descendants(doc.root()) {
-        match doc.node_kind(id) {
-            Some(NodeKind::Comment(_)) if config.forbid_comments => {
-                return Err(uppsala::XmlError::well_formedness(
-                    "document contained illegal XML comments",
-                    0,
-                    0,
-                ));
-            }
-            Some(NodeKind::ProcessingInstruction(_)) if config.forbid_pis => {
-                return Err(uppsala::XmlError::well_formedness(
+    if !doc.has_any_misc_kind(
+        config.forbid_comments,
+        config.forbid_pis,
+        config.forbid_cdata,
+    ) {
+        return Ok(());
+    }
+
+    let check_node = |id: NodeId| -> Result<(), uppsala::XmlError> {
+        match doc.node_kind_tag_of(id) {
+            Some(NodeKindTag::Comment) if config.forbid_comments => Err(
+                uppsala::XmlError::well_formedness("document contained illegal XML comments", 0, 0),
+            ),
+            Some(NodeKindTag::ProcessingInstruction) if config.forbid_pis => {
+                Err(uppsala::XmlError::well_formedness(
                     "document contained illegal processing instructions",
                     0,
                     0,
-                ));
+                ))
             }
-            Some(NodeKind::CData(_)) if config.forbid_cdata => {
-                return Err(uppsala::XmlError::well_formedness(
+            Some(NodeKindTag::CData) if config.forbid_cdata => {
+                Err(uppsala::XmlError::well_formedness(
                     "document contained illegal CDATA sections",
                     0,
                     0,
-                ));
+                ))
             }
-            _ => {}
+            _ => Ok(()),
+        }
+    };
+
+    if let Some((start, end)) = doc.compact_subtree_range(doc.root()) {
+        for idx in start..end {
+            check_node(NodeId::new(idx))?;
+        }
+        return Ok(());
+    }
+
+    let root = doc.root();
+    let mut cur = root;
+    loop {
+        check_node(cur)?;
+        if let Some(fc) = doc.first_child(cur) {
+            cur = fc;
+            continue;
+        }
+        loop {
+            if cur == root {
+                return Ok(());
+            }
+            if let Some(sib) = doc.next_sibling(cur) {
+                cur = sib;
+                break;
+            }
+            match doc.parent(cur) {
+                Some(p) => cur = p,
+                None => return Ok(()),
+            }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

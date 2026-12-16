@@ -3,6 +3,8 @@
 // These functions simplify namespace-aware element lookup and attribute extraction
 // when deserializing SAML XML using the uppsala library.
 
+use std::borrow::Cow;
+
 use jiff::{SignedDuration, Timestamp};
 use uppsala::{Document, NodeId};
 
@@ -30,15 +32,33 @@ pub fn find_unique_child_element<'a>(
     namespace_uri: &str,
     local_name: &str,
 ) -> Result<Option<NodeId>, XmlError> {
-    let found = find_child_elements(doc, parent, namespace_uri, local_name);
-    match found.as_slice() {
-        [] => Ok(None),
-        [only] => Ok(Some(*only)),
-        _ => Err(XmlError::UnexpectedElement(format!(
-            "{local_name} must occur at most once, found {}",
-            found.len()
-        ))),
+    let target_ns_id = doc.resolve_namespace_id(namespace_uri);
+    if doc.is_compact() && target_ns_id.is_none() {
+        return Ok(None);
     }
+    let mut first = None;
+    let mut count = 0usize;
+    for child in doc.children_iter(parent) {
+        let matched = if let Some(ns_id) = target_ns_id {
+            doc.element_ns_id_and_local(child)
+                .is_some_and(|(id, _, local)| id == ns_id && local == local_name)
+        } else {
+            doc.element_qname_parts(child)
+                .is_some_and(|(ns, _, local)| ns == Some(namespace_uri) && local == local_name)
+        };
+        if matched {
+            count += 1;
+            if first.is_none() {
+                first = Some(child);
+            }
+        }
+    }
+    if count > 1 {
+        return Err(XmlError::UnexpectedElement(format!(
+            "{local_name} must occur at most once, found {count}"
+        )));
+    }
+    Ok(first)
 }
 
 /// Find all direct child elements matching the given namespace URI and local name.
@@ -52,17 +72,22 @@ pub fn find_child_elements<'a>(
 }
 
 /// Get a required attribute from an element by local name.
+#[inline]
 pub fn required_attribute<'a>(
     doc: &'a Document<'a>,
     node: NodeId,
     attr_name: &str,
 ) -> Result<&'a str, XmlError> {
-    let elem = doc.element(node).ok_or(XmlError::NotAnElement)?;
-    doc.get_attribute(node, attr_name)
-        .ok_or_else(|| XmlError::MissingAttribute {
-            element: elem.name.local_name.to_string(),
-            attribute: attr_name.to_string(),
-        })
+    if let Some(value) = doc.get_attribute(node, attr_name) {
+        return Ok(value);
+    }
+    let (_, _, local) = doc
+        .element_qname_parts(node)
+        .ok_or(XmlError::NotAnElement)?;
+    Err(XmlError::MissingAttribute {
+        element: local.to_string(),
+        attribute: attr_name.to_string(),
+    })
 }
 
 /// Get an optional attribute from an element by local name.
@@ -96,8 +121,56 @@ pub fn parse_optional_datetime_attr(
     }
 }
 
+/// Fast-path parser for the standard 20-byte UTC SAML wire format
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+///
+/// Why this exists: SAML metadata aggregates (e.g. eduGAIN) and responses
+/// carry tens of thousands of `validUntil` / `IssueInstant` timestamps, almost
+/// all in exact 20-byte UTC form. Decoding the fixed ASCII offsets directly
+/// avoids `jiff`'s generic RFC 3339 / `strtime` format-string dispatch while
+/// still validating calendar dates via `jiff::civil::DateTime::new`. Returns
+/// `None` for any other valid or invalid shape so callers fall back cleanly to
+/// `jiff`'s full parser.
+#[inline]
+pub(crate) fn parse_utc_datetime_fast(s: &str) -> Option<Timestamp> {
+    let b = s.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    #[inline(always)]
+    fn d2(hi: u8, lo: u8) -> Option<i8> {
+        let a = hi.wrapping_sub(b'0');
+        let b = lo.wrapping_sub(b'0');
+        if a < 10 && b < 10 {
+            Some((a * 10 + b) as i8)
+        } else {
+            None
+        }
+    }
+    let y_hi = d2(b[0], b[1])? as i16;
+    let y_lo = d2(b[2], b[3])? as i16;
+    let year = y_hi * 100 + y_lo;
+    let month = d2(b[5], b[6])?;
+    let day = d2(b[8], b[9])?;
+    let hour = d2(b[11], b[12])?;
+    let minute = d2(b[14], b[15])?;
+    let second = d2(b[17], b[18])?;
+    let dt = jiff::civil::DateTime::new(year, month, day, hour, minute, second, 0).ok()?;
+    jiff::tz::Offset::UTC.to_timestamp(dt).ok()
+}
+
 /// Parse an xs:dateTime string into a `jiff::Timestamp`.
 pub fn parse_datetime(s: &str) -> Result<Timestamp, XmlError> {
+    if let Some(ts) = parse_utc_datetime_fast(s) {
+        return Ok(ts);
+    }
     if !s.contains('[') && !s.contains(']') {
         // Try RFC 3339 format first (most common in SAML)
         if let Ok(ts) = s.parse::<Timestamp>() {
@@ -115,9 +188,100 @@ pub fn parse_datetime(s: &str) -> Result<Timestamp, XmlError> {
     Err(XmlError::InvalidDateTime(s.to_string()))
 }
 
+/// Format a `jiff::Timestamp` into a 20-byte stack buffer as
+/// `YYYY-MM-DDTHH:MM:SSZ` when the UTC year is in `0000..=9999`.
+///
+/// Why this returns `Cow<'a, str>` into a caller-owned `[u8; 20]`: SAML
+/// responses and metadata emit multiple timestamps per message (`IssueInstant`,
+/// `NotBefore`, `NotOnOrAfter`, `AuthnInstant`, `validUntil`), and writing the
+/// fixed ASCII digits on the stack avoids both heap allocation and `strftime`
+/// format-string interpretation. Years outside `0000..=9999` fall back to
+/// `strftime`.
+#[inline]
+pub(crate) fn format_datetime_cow<'a>(dt: &Timestamp, buf: &'a mut [u8; 20]) -> Cow<'a, str> {
+    let civil = jiff::tz::Offset::UTC.to_datetime(*dt);
+    let year = civil.year();
+    if (0..=9999).contains(&year) {
+        let y = year as u16;
+        buf[0] = b'0' + (y / 1000) as u8;
+        buf[1] = b'0' + ((y / 100) % 10) as u8;
+        buf[2] = b'0' + ((y / 10) % 10) as u8;
+        buf[3] = b'0' + (y % 10) as u8;
+        buf[4] = b'-';
+        let mo = civil.month() as u8;
+        buf[5] = b'0' + (mo / 10);
+        buf[6] = b'0' + (mo % 10);
+        buf[7] = b'-';
+        let d = civil.day() as u8;
+        buf[8] = b'0' + (d / 10);
+        buf[9] = b'0' + (d % 10);
+        buf[10] = b'T';
+        let h = civil.hour() as u8;
+        buf[11] = b'0' + (h / 10);
+        buf[12] = b'0' + (h % 10);
+        buf[13] = b':';
+        let mi = civil.minute() as u8;
+        buf[14] = b'0' + (mi / 10);
+        buf[15] = b'0' + (mi % 10);
+        buf[16] = b':';
+        let s = civil.second() as u8;
+        buf[17] = b'0' + (s / 10);
+        buf[18] = b'0' + (s % 10);
+        buf[19] = b'Z';
+        // Every byte written above is ASCII (`0`-`9`, `-`, `T`, `:`, `Z`).
+        Cow::Borrowed(std::str::from_utf8(buf).expect("ASCII timestamp"))
+    } else {
+        Cow::Owned(dt.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+    }
+}
+
+/// Format an `i64` into a stack buffer without heap allocation.
+///
+/// Used by XML serializers (`AttributeValue::Integer`, endpoint indexes, counts)
+/// so emitting numeric attributes/text never allocates a temporary `String`.
+#[inline]
+pub(crate) fn format_i64_buf(val: i64, buf: &mut [u8; 20]) -> &str {
+    let neg = val < 0;
+    let mut n = val.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    std::str::from_utf8(&buf[pos..]).expect("ASCII decimal digits")
+}
+
+/// Format a `u64` into a 20-byte stack buffer without heap allocation.
+///
+/// Why 20 bytes: `u64::MAX` (`18446744073709551615`) is exactly 20 decimal
+/// digits, so any unsigned integer fits on the stack with zero allocations
+/// when serializing SAML counts, endpoint indexes, or proxy limits.
+#[inline]
+pub(crate) fn format_u64_buf(mut n: u64, buf: &mut [u8; 20]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).expect("ASCII decimal digits")
+}
+
 /// Format a `jiff::Timestamp` as xs:dateTime string (ISO 8601 / RFC 3339).
 pub fn format_datetime(dt: &Timestamp) -> String {
-    dt.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+    let mut buf = [0u8; 20];
+    format_datetime_cow(dt, &mut buf).into_owned()
 }
 
 /// The earliest instant [`format_datetime`] writes as a valid `xs:dateTime`
@@ -218,8 +382,8 @@ pub fn required_child_text<'a>(
 ) -> Result<String, XmlError> {
     let child = find_child_element(doc, parent, namespace_uri, local_name).ok_or_else(|| {
         let parent_name = doc
-            .element(parent)
-            .map(|e| e.name.local_name.to_string())
+            .element_qname_parts(parent)
+            .map(|(_, _, local)| local.to_string())
             .unwrap_or_else(|| "unknown".to_string());
         XmlError::MissingElement {
             parent: parent_name,
@@ -241,18 +405,19 @@ pub fn optional_child_text<'a>(
 }
 
 /// Verify that an element has the expected namespace and local name.
+#[inline]
 pub fn verify_element(
     doc: &Document<'_>,
     node: NodeId,
     expected_ns: &str,
     expected_local: &str,
 ) -> Result<(), XmlError> {
-    let elem = doc.element(node).ok_or(XmlError::NotAnElement)?;
-    if elem.matches_name_ns(expected_ns, expected_local) {
+    let (ns, _, local) = doc
+        .element_qname_parts(node)
+        .ok_or(XmlError::NotAnElement)?;
+    if ns == Some(expected_ns) && local == expected_local {
         Ok(())
     } else {
-        let local = elem.name.local_name.as_ref();
-        let ns = elem.name.namespace_uri.as_ref().map(|c| c.as_ref());
         Err(XmlError::UnexpectedElement(format!(
             "Expected {{{}}}:{}, found {{{}}}:{}",
             expected_ns,
