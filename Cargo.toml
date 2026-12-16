@@ -13,6 +13,29 @@ resolver = "3"
 [profile.dev]
 debug = "line-tables-only"
 
+# Optimize pure-Rust post-quantum and hash primitives even in debug builds.
+# Why: `tests/pqc.rs` signs and verifies all 18 ML-DSA / SLH-DSA parameter sets
+# and URI spellings sequentially; at opt-level = 0, SLH-DSA-256s hash-tree
+# signing crosses libtest's 60s warning threshold in CI (`cargo test --workspace`).
+# `slh-dsa` and `ml-dsa` are generic crates whose monomorphized code is emitted
+# inside `kryptering` / `bergshamra-crypto`, so optimizing those crates too
+# brings debug PQC tests down from minutes to seconds without slowing down
+# incremental compiles of workspace crates.
+[profile.dev.package.kryptering]
+opt-level = 2
+[profile.dev.package.bergshamra-crypto]
+opt-level = 2
+[profile.dev.package.slh-dsa]
+opt-level = 2
+[profile.dev.package.ml-dsa]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
+[profile.dev.package.sha3]
+opt-level = 2
+[profile.dev.package.keccak]
+opt-level = 2
+
 # Optimized profile with full debug symbols for `perf`/flamegraph sessions
 # without altering the default `release` or `bench` profiles.
 [profile.profiling]

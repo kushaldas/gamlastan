@@ -550,6 +550,25 @@ impl SamlSigner {
         // Check streaming eligibility: only standard single-reference enveloped
         // templates without extra attributes/children/parameters take the
         // streaming path; everything else falls back to the DOM signer.
+        //
+        // Namespace-scope guard: `build_enveloped_signature_from_digest`
+        // regenerates `<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">`
+        // wrapped only with `root_ns_decls`. If the caller's template uses a
+        // non-`ds` prefix (e.g. `<sig:Signature xmlns:sig="...">` with
+        // `<sig:KeyInfo>`) or declares any additional signature-local namespace
+        // binding that `<KeyInfo>` could inherit, fall back to DOM signing so
+        // the original namespace scope is preserved cleanly.
+        let Some(sig_elem) = sig_doc.element(sig_node) else {
+            return Ok(None);
+        };
+        if sig_elem.name.prefix.as_deref() != Some("ds")
+            || sig_elem
+                .namespace_declarations
+                .iter()
+                .any(|(pfx, uri)| !(pfx.as_ref() == "ds" && uri.as_ref() == XMLDSIG_NS))
+        {
+            return Ok(None);
+        }
         if has_extra_sig_child
             || has_extra_si_child
             || sig_doc.has_attributes(sig_node)
@@ -735,6 +754,22 @@ impl SamlSigner {
         // Obtain the prepared signing context BEFORE streaming the full
         // payload so missing-key / bad-cert errors fail immediately.
         let ctx = self.prepared_dsig_context()?;
+
+        // Enforce the same 128-element nesting depth limit (`DEFAULT_MAX_DEPTH`)
+        // as `uppsala::parse` / `parse_secure_metadata` before invoking
+        // `bergshamra_c14n::stream::try_stream_canonicalize` (which uses an
+        // uncapped tag stack). Exceeding the cap falls back to DOM preflight so
+        // signing rejects deeply nested documents that secure consumers refuse.
+        if !super::verifier::prescreen_streaming_xml(
+            &xml_with_template.as_bytes()[info.sig_range.end..],
+            1,
+            0,
+            uppsala::parser::DEFAULT_MAX_DEPTH as usize,
+            false,
+            false,
+        ) {
+            return Ok(None);
+        }
 
         // Stream the raw XML directly through C14N (skipping the template's
         // byte range) into the unboxed digest context — zero DOM allocation
@@ -1056,5 +1091,98 @@ mod tests {
             .sign_enveloped_owned(after_issuer.to_string())
             .unwrap();
         assert!(verifier.verify_enveloped(&signed_after).unwrap().is_valid());
+    }
+
+    /// Regression test for PR #101 review comment #1: streaming signing must
+    /// enforce the same 128-element nesting limit (`DEFAULT_MAX_DEPTH`) as
+    /// `uppsala::parse`, refusing to sign deeply nested documents that secure
+    /// consumers reject.
+    #[test]
+    fn streaming_sign_enforces_max_element_depth() {
+        let key_pem = include_bytes!("../../tests/fixtures/enc-key.pem");
+        let cert_pem = include_bytes!("../../tests/fixtures/enc-cert.pem");
+        let mut sign_km = KeysManager::new();
+        let mut key = bergshamra_keys::loader::load_pem_auto(key_pem, None).unwrap();
+        let cert = bergshamra_keys::loader::load_x509_cert_pem(cert_pem).unwrap();
+        key.x509_chain = cert.x509_chain.clone();
+        sign_km.add_key(key);
+        let signer = SamlSigner::new(sign_km);
+
+        let max_depth = uppsala::parser::DEFAULT_MAX_DEPTH as usize;
+        let mut over_cap = String::new();
+        over_cap.push_str(
+            r##"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_d" entityID="https://idp.example.org/d"><ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="#_d"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature>"##,
+        );
+        // Root counts as depth 1; adding `max_depth` nested `<n>` elements makes
+        // total depth `max_depth + 1` (129 > 128).
+        for _ in 0..max_depth {
+            over_cap.push_str("<n>");
+        }
+        for _ in 0..max_depth {
+            over_cap.push_str("</n>");
+        }
+        over_cap.push_str("</md:EntityDescriptor>");
+
+        let err_ref = signer
+            .sign_enveloped(&over_cap)
+            .expect_err("sign_enveloped must reject nesting beyond DEFAULT_MAX_DEPTH");
+        assert!(
+            err_ref.to_string().contains("maximum depth"),
+            "unexpected error: {err_ref}"
+        );
+        let err_owned = signer
+            .sign_enveloped_owned(over_cap)
+            .expect_err("sign_enveloped_owned must reject nesting beyond DEFAULT_MAX_DEPTH");
+        assert!(
+            err_owned.to_string().contains("maximum depth"),
+            "unexpected error: {err_owned}"
+        );
+    }
+
+    /// Regression test for PR #101 review comment #2: templates declaring the
+    /// XML-DSig prefix locally on `<sig:Signature xmlns:sig="...">` (or adding
+    /// extra signature-local namespaces inherited by `<KeyInfo>`) must not lose
+    /// their namespace bindings on the streaming path; falling back to DOM
+    /// signing preserves the original namespace scope and produces a valid
+    /// signature.
+    #[test]
+    fn sign_enveloped_preserves_signature_local_namespaces_and_custom_prefix() {
+        let key_pem = include_bytes!("../../tests/fixtures/enc-key.pem");
+        let cert_pem = include_bytes!("../../tests/fixtures/enc-cert.pem");
+        let mut sign_km = KeysManager::new();
+        let mut key = bergshamra_keys::loader::load_pem_auto(key_pem, None).unwrap();
+        let cert = bergshamra_keys::loader::load_x509_cert_pem(cert_pem).unwrap();
+        key.x509_chain = cert.x509_chain.clone();
+        sign_km.add_key(key);
+        let signer = SamlSigner::new(sign_km);
+
+        let mut verify_km = KeysManager::new();
+        verify_km.add_key(cert);
+        let verifier = crate::crypto::SamlVerifier::new(verify_km);
+
+        // Case A: non-`ds` prefix (`sig:`) declared only on `<sig:Signature>`,
+        // NOT on `<md:EntityDescriptor>`, and used inside `<sig:KeyInfo>`.
+        let custom_prefix_tpl = r##"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" ID="_sig1" entityID="https://idp.example.org/sig1"><sig:Signature xmlns:sig="http://www.w3.org/2000/09/xmldsig#"><sig:SignedInfo><sig:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><sig:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><sig:Reference URI="#_sig1"><sig:Transforms><sig:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><sig:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></sig:Transforms><sig:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><sig:DigestValue/></sig:Reference></sig:SignedInfo><sig:SignatureValue/><sig:KeyInfo><sig:X509Data/></sig:KeyInfo></sig:Signature><md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/></md:EntityDescriptor>"##;
+        let signed_custom = signer
+            .sign_enveloped(custom_prefix_tpl)
+            .expect("custom sig: prefix template must sign cleanly");
+        assert!(signed_custom.contains("X509Certificate"));
+        assert!(verifier
+            .verify_enveloped(&signed_custom)
+            .unwrap()
+            .is_valid());
+
+        // Case B: `<ds:Signature>` declares an extra local namespace (`ext:`)
+        // used inside `<ds:KeyInfo>`, which would be lost if regenerated as
+        // bare `<ds:Signature xmlns:ds="...">`.
+        let extra_local_ns_tpl = r##"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" ID="_sig2" entityID="https://idp.example.org/sig2"><ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:ext="urn:example:hint"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="#_sig2"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/><ds:KeyInfo><ext:Hint>k1</ext:Hint><ds:X509Data/></ds:KeyInfo></ds:Signature><md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/></md:EntityDescriptor>"##;
+        let signed_extra_ns = signer
+            .sign_enveloped(extra_local_ns_tpl)
+            .expect("signature-local namespace inherited by KeyInfo must sign cleanly");
+        assert!(signed_extra_ns.contains("ext:Hint"));
+        assert!(verifier
+            .verify_enveloped(&signed_extra_ns)
+            .unwrap()
+            .is_valid());
     }
 }

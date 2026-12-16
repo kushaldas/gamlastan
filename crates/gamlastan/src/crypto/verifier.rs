@@ -35,6 +35,178 @@ enum SignatureSelection {
     All,
 }
 
+/// Single-pass zero-allocation pre-screener for the streaming enveloped
+/// signing and verification fast paths.
+///
+/// Why this exists: `bergshamra_c14n::stream::try_stream_canonicalize` uses an
+/// uncapped element tag stack, whereas `uppsala::parse` / `parse_secure_metadata`
+/// enforce `uppsala::parser::DEFAULT_MAX_DEPTH` (128). Scanning `bytes` in one
+/// linear pass before invoking streaming C14N:
+/// 1. Enforces the exact same `depth >= max_depth` element-nesting cap as
+///    `uppsala`, returning `false` so callers fall back to the DOM parser (which
+///    rejects with its standard depth-exceeded error).
+/// 2. When `forbid_misc` is `true` (streaming verification), rejects any `<!`
+///    (comments, CDATA, DTD/ENTITY) or `<?` (PIs) so `forbid_cdata`,
+///    `forbid_dtd`, and `reject_split_metadata_text` hold vacuously.
+/// 3. When `check_ds_object` is `true` (E91), returns `false` on any element
+///    whose local name is `Object` so the full namespace-aware DOM E91 check
+///    runs.
+/// 4. Fuses all checks into a single memory pass over large federation feeds
+///    (such as 95 MB eduGAIN) instead of scanning the payload multiple times.
+pub(crate) fn prescreen_streaming_xml(
+    bytes: &[u8],
+    initial_depth: usize,
+    expected_end_depth: usize,
+    max_depth: usize,
+    forbid_misc: bool,
+    check_ds_object: bool,
+) -> bool {
+    let mut depth = initial_depth;
+    let mut i = 0;
+    let len = bytes.len();
+
+    while i < len {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let pos = i + rel;
+        let Some(&next) = bytes.get(pos + 1) else {
+            return false;
+        };
+
+        match next {
+            b'!' => {
+                if forbid_misc {
+                    return false;
+                }
+                // In signing mode comments are valid in streaming C14N, while
+                // DOCTYPE/CDATA/ENTITY declarations must fall back to DOM.
+                if bytes[pos..].starts_with(b"<!--") {
+                    let mut j = pos + 4;
+                    let mut closed = false;
+                    while j + 2 < len {
+                        if bytes[j] == b'-' && bytes[j + 1] == b'-' && bytes[j + 2] == b'>' {
+                            i = j + 3;
+                            closed = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            b'?' => {
+                if forbid_misc {
+                    return false;
+                }
+                let mut j = pos + 2;
+                let mut closed = false;
+                while j + 1 < len {
+                    if bytes[j] == b'?' && bytes[j + 1] == b'>' {
+                        i = j + 2;
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'/' => {
+                // Closing tag `</name>`: scan for `>` or stray `<` using a
+                // slice `position` call so LLVM can auto-vectorize the scan.
+                let Some(rel_end) = bytes[pos + 2..]
+                    .iter()
+                    .position(|&b| b == b'>' || b == b'<')
+                else {
+                    return false;
+                };
+                let end = pos + 2 + rel_end;
+                if bytes[end] == b'<' || depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                i = end + 1;
+            }
+            _ => {
+                // Start tag or self-closing tag `<name ...>` / `<name .../>`.
+                // Match `uppsala`'s `self.open.len() >= max_depth` check before
+                // handling self-closing so a 129th self-closing tag is rejected
+                // identically to `uppsala::parse`.
+                if depth >= max_depth {
+                    return false;
+                }
+
+                let mut j = pos + 1;
+                if check_ds_object {
+                    let name_start = j;
+                    while j < len
+                        && !matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>' | b'<')
+                    {
+                        j += 1;
+                    }
+                    let qname = &bytes[name_start..j];
+                    let local = match qname.iter().rposition(|&b| b == b':') {
+                        Some(colon) => &qname[colon + 1..],
+                        None => qname,
+                    };
+                    if local == b"Object" {
+                        return false;
+                    }
+                }
+
+                // Advance to the matching `>` using vectorized slice scans:
+                // jump across quoted attribute spans with `position(|b| b == q)`
+                // so a `>` or `/>` inside an attribute cannot corrupt depth and
+                // multi-megabyte feeds avoid byte-by-byte branching.
+                let mut span_start = j;
+                let self_closing;
+                loop {
+                    let Some(rel_tok) = bytes[j..]
+                        .iter()
+                        .position(|&b| b == b'>' || b == b'"' || b == b'\'' || b == b'<')
+                    else {
+                        return false;
+                    };
+                    let tok_pos = j + rel_tok;
+                    match bytes[tok_pos] {
+                        b'>' => {
+                            // Only a `/` inside the current unquoted span
+                            // immediately before `>` marks a self-closing tag;
+                            // if `tok_pos == span_start` the previous byte was
+                            // a closing quote.
+                            self_closing = tok_pos > span_start && bytes[tok_pos - 1] == b'/';
+                            i = tok_pos + 1;
+                            break;
+                        }
+                        b'"' | b'\'' => {
+                            let quote = bytes[tok_pos];
+                            let Some(rel_close) =
+                                bytes[tok_pos + 1..].iter().position(|&b| b == quote)
+                            else {
+                                return false;
+                            };
+                            j = tok_pos + 1 + rel_close + 1;
+                            span_start = j;
+                        }
+                        _ => return false,
+                    }
+                }
+                if !self_closing {
+                    depth += 1;
+                }
+            }
+        }
+    }
+
+    depth == expected_end_depth
+}
+
 /// Zero-materialization check for whether `node` is `<ds:{local_name}>`.
 ///
 /// Uses `doc.element_qname_parts` rather than `doc.element` so verification
@@ -715,23 +887,29 @@ impl SamlVerifier {
         }
 
         // Pre-screen bytes outside the signature fragment so we never bypass
-        // DTD/CDATA/split-text/E91 checks when skipping full-DOM parsing:
+        // DTD/CDATA/split-text/E91 or nesting-depth (DEFAULT_MAX_DEPTH = 128)
+        // checks when skipping full-DOM parsing:
         // - `head` (prolog + root start tag): must not carry DTD/ENTITY/CDATA.
-        // - `tail` (entire payload after `</ds:Signature>`): must not contain
-        //   `<!` (comments, CDATA, DTD) or `<?` (PIs), guaranteeing both
-        //   `forbid_cdata` and `reject_split_metadata_text` hold vacuously.
-        // - When E91 is active, `tail` must not contain `<Object` or `:Object`.
+        // - `tail` (entire payload after `</ds:Signature>`): single-pass scan
+        //   enforcing `DEFAULT_MAX_DEPTH`, forbidding `<!` / `<?` (guaranteeing
+        //   `forbid_cdata` and `reject_split_metadata_text` hold vacuously),
+        //   and flagging any `<Object` / `<prefix:Object` tag when E91 is on.
         let head = &signed_xml[..sig_info.sig_range.start];
+        let sig_xml = &signed_xml[sig_info.sig_range.clone()];
         let tail = &signed_xml[sig_info.sig_range.end..];
+        let max_depth = uppsala::parser::DEFAULT_MAX_DEPTH as usize;
         if head.contains("<!DOCTYPE")
             || head.contains("<!ENTITY")
             || head.contains("<![CDATA[")
-            || tail.contains("<!")
-            || tail.contains("<?")
+            || !prescreen_streaming_xml(
+                tail.as_bytes(),
+                1,
+                0,
+                max_depth,
+                true,
+                self.reject_ds_object,
+            )
         {
-            return Ok(None);
-        }
-        if self.reject_ds_object && (tail.contains("<Object") || tail.contains(":Object")) {
             return Ok(None);
         }
 
@@ -741,8 +919,10 @@ impl SamlVerifier {
 
         // Parse only the small `<ds:Signature>` fragment wrapped with root
         // namespace declarations and enforce every SAML policy guard on it.
+        // Note: `parse_secure_metadata(&wrapped)` also enforces `DEFAULT_MAX_DEPTH`
+        // inside `<ds:Signature>` at the exact same root depth (1). When all
+        // guards are explicitly disabled, still pre-screen `sig_xml` for depth.
         if self.reject_ds_object || check_algorithms || check_transforms {
-            let sig_xml = &signed_xml[sig_info.sig_range.clone()];
             let wrapped = wrap_signature_fragment(sig_xml, &sig_info.root_ns_decls);
             let Ok(sig_doc) = crate::xml::parse_secure_metadata(&wrapped) else {
                 return Ok(None);
@@ -774,6 +954,8 @@ impl SamlVerifier {
                 validate_signature_transforms(&sig_doc, sig_node, &self.transform_policy)?;
                 validate_signature_key_info(&sig_doc, sig_node, &self.transform_policy)?;
             }
+        } else if !prescreen_streaming_xml(sig_xml.as_bytes(), 1, 1, max_depth, false, false) {
+            return Ok(None);
         }
 
         match verify_streaming(&self.dsig_ctx, signed_xml) {
@@ -801,9 +983,19 @@ impl SamlVerifier {
         let check_transforms = !self.transform_policy.is_permissive();
 
         // Guard against callers passing a raw `uppsala::parse` document carrying
-        // CDATA or split text when any SAML guard is enabled. Both checks are
-        // O(1) on compact trees when no CDATA/comment/PI exists.
+        // a DOCTYPE, CDATA, or split text when any SAML guard is enabled.
+        // Why check `doc.doctype`: `verify_enveloped` / `verify_all_enveloped`
+        // parse via `parse_secure_metadata` (which rejects `<!DOCTYPE>` at parse
+        // time), whereas callers of the document API may pass a `Document` from
+        // `uppsala::parse`. Adding a harmless DOCTYPE does not alter canonical
+        // signed bytes, so without this guard the document API would accept a
+        // DTD-bearing document that the string API rejects.
         if self.reject_ds_object || check_algorithms || check_transforms {
+            if doc.doctype.is_some() {
+                return Err(CryptoError::VerificationFailed(
+                    "document contained a forbidden DOCTYPE declaration".to_string(),
+                ));
+            }
             if doc.has_any_misc_kind(false, false, true) {
                 return Err(CryptoError::VerificationFailed(
                     "document contained illegal CDATA sections".to_string(),
@@ -1313,5 +1505,140 @@ mod tests {
             "<md:Organization><md:OrganizationName xml:lang=\"en\">Foo<!--split-->Bar</md:OrganizationName></md:Organization></md:EntityDescriptor>",
         );
         assert!(verifier.verify_enveloped(&with_split_text).is_err());
+    }
+
+    /// Regression test for PR #101 review comment #1: streaming verification
+    /// must enforce the same 128-element nesting depth cap (`DEFAULT_MAX_DEPTH`)
+    /// as `parse_secure_metadata` / `uppsala::parse` instead of feeding deeply
+    /// nested XML into `bergshamra_c14n::stream`'s uncapped tag stack.
+    ///
+    /// Also checks exact boundary behavior (128 levels admitted, 129 rejected)
+    /// and verifies that quoted `>` / `/>` inside attribute values do not
+    /// skew the depth counter.
+    #[test]
+    fn streaming_verify_enforces_max_element_depth() {
+        let key_pem = include_bytes!("../../tests/fixtures/enc-key.pem");
+        let cert_pem = include_bytes!("../../tests/fixtures/enc-cert.pem");
+        let mut sign_km = KeysManager::new();
+        let mut key = bergshamra_keys::loader::load_pem_auto(key_pem, None).unwrap();
+        let cert = bergshamra_keys::loader::load_x509_cert_pem(cert_pem).unwrap();
+        key.x509_chain = cert.x509_chain.clone();
+        sign_km.add_key(key);
+        let signer = crate::crypto::SamlSigner::new(sign_km);
+
+        let mut verify_km = KeysManager::new();
+        verify_km.add_key(cert);
+        let verifier = SamlVerifier::new(verify_km.clone());
+
+        // Helper: build `<md:EntityDescriptor ...>{sig_placeholder}<n>...</n></md:EntityDescriptor>`
+        // with total element nesting `total_depth` (including the root).
+        let build_nested = |sig: &str, total_depth: usize| -> String {
+            let inner = total_depth - 1;
+            let mut xml = String::new();
+            xml.push_str(
+                r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_depth" entityID="https://idp.example.org/depth">"#,
+            );
+            xml.push_str(sig);
+            for _ in 0..inner {
+                xml.push_str("<n a=\"x/>y\">");
+            }
+            for _ in 0..inner {
+                xml.push_str("</n>");
+            }
+            xml.push_str("</md:EntityDescriptor>");
+            xml
+        };
+
+        let sig_tpl = r##"<ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="#_depth"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature>"##;
+
+        let max_depth = uppsala::parser::DEFAULT_MAX_DEPTH as usize;
+
+        // Exact boundary (128 levels total, with `/>` inside quoted attribute)
+        // must sign and verify cleanly via the streaming fast path.
+        let at_cap_signed = signer
+            .sign_enveloped(&build_nested(sig_tpl, max_depth))
+            .expect("depth == DEFAULT_MAX_DEPTH must be accepted");
+        assert!(verifier
+            .verify_enveloped(&at_cap_signed)
+            .unwrap()
+            .is_valid());
+
+        // Exceeding the cap (129 levels total) must be rejected before
+        // streaming C14N both with default guards and with all SAML guards off.
+        let sig_start = at_cap_signed.find("<ds:Signature").unwrap();
+        let sig_end = at_cap_signed.find("</ds:Signature>").unwrap() + "</ds:Signature>".len();
+        let real_sig = &at_cap_signed[sig_start..sig_end];
+        let over_cap = build_nested(real_sig, max_depth + 1);
+        let err = verifier
+            .verify_enveloped(&over_cap)
+            .expect_err("depth > DEFAULT_MAX_DEPTH must be rejected on streaming verify");
+        assert!(
+            err.to_string().contains("maximum depth"),
+            "expected depth-limit error, got: {err}"
+        );
+
+        let mut permissive_verifier = SamlVerifier::with_ds_object_rejection(verify_km, false);
+        permissive_verifier.set_algorithm_policy(AlgorithmPolicy::permissive());
+        permissive_verifier.set_transform_policy(TransformPolicy::permissive());
+        permissive_verifier.set_reject_hmac_signatures(false);
+        assert!(
+            permissive_verifier.verify_enveloped(&over_cap).is_err(),
+            "depth > DEFAULT_MAX_DEPTH must still fail when all SAML guards are disabled"
+        );
+    }
+
+    /// Regression test for PR #101 review comment #3: pre-parsed document
+    /// entry points (`verify_enveloped_document` and
+    /// `verify_all_enveloped_document`) must reject `doc.doctype` whenever SAML
+    /// guards are enabled, preserving parity with `verify_enveloped` and
+    /// `verify_all_enveloped` even if the caller parsed with `uppsala::parse`.
+    #[test]
+    fn document_verify_rejects_doctype_with_string_parity() {
+        let key_pem = include_bytes!("../../tests/fixtures/enc-key.pem");
+        let cert_pem = include_bytes!("../../tests/fixtures/enc-cert.pem");
+        let mut sign_km = KeysManager::new();
+        let mut key = bergshamra_keys::loader::load_pem_auto(key_pem, None).unwrap();
+        let cert = bergshamra_keys::loader::load_x509_cert_pem(cert_pem).unwrap();
+        key.x509_chain = cert.x509_chain.clone();
+        sign_km.add_key(key);
+        let signer = crate::crypto::SamlSigner::new(sign_km);
+
+        let mut verify_km = KeysManager::new();
+        verify_km.add_key(cert);
+        let verifier = SamlVerifier::new(verify_km);
+
+        let template = r##"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_dtd1" entityID="https://idp.example.org/dtd"><ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="#_dtd1"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature><md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/></md:EntityDescriptor>"##;
+        let signed = signer.sign_enveloped(template).unwrap();
+
+        // Prepending a harmless DOCTYPE does not alter canonicalized signed
+        // bytes, so the signature itself would still verify unless the document
+        // guard explicitly rejects `doc.doctype`.
+        let with_doctype = format!("<!DOCTYPE md:EntityDescriptor>{signed}");
+        assert!(
+            verifier.verify_enveloped(&with_doctype).is_err(),
+            "string verify_enveloped must reject DOCTYPE"
+        );
+        assert!(
+            verifier.verify_all_enveloped(&with_doctype).is_err(),
+            "string verify_all_enveloped must reject DOCTYPE"
+        );
+
+        let raw_doc =
+            uppsala::parse(&with_doctype).expect("uppsala::parse admits harmless DOCTYPE");
+        assert!(raw_doc.doctype.is_some());
+        let err_single = verifier
+            .verify_enveloped_document(&raw_doc)
+            .expect_err("verify_enveloped_document must reject DOCTYPE");
+        assert!(
+            err_single.to_string().contains("DOCTYPE"),
+            "unexpected error: {err_single}"
+        );
+        let err_all = verifier
+            .verify_all_enveloped_document(&raw_doc)
+            .expect_err("verify_all_enveloped_document must reject DOCTYPE");
+        assert!(
+            err_all.to_string().contains("DOCTYPE"),
+            "unexpected error: {err_all}"
+        );
     }
 }
