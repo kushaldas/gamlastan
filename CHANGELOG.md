@@ -68,6 +68,34 @@ where needed to correct protocol handling.
   not an error; the verifier is `None` when the SP has no usable key, which
   refuses a signed request and leaves an unsigned one unauthenticated.
   Integrators no longer need to re-implement this binding check.
+- `crypto::SamlVerifier::verify_enveloped_document` and
+  `verify_all_enveloped_document`: verify enveloped XML signatures directly
+  against an already-parsed `uppsala::Document` without reparsing the XML,
+  applying the same DTD, CDATA, split-text, E91 `<ds:Object>`, algorithm-policy,
+  and transform-policy guards as the string entry points.
+- `crypto::SamlSigner::sign_enveloped_owned`: sign an owned SAML XML string
+  without an extra full-document clone on the DOM fallback path.
+- `gamlastan-mdq`: add `MdqClient::get_shared` returning `Arc<CachedMetadata>`
+  for O(1) warm-hit metadata lookups without cloning `EntityDescriptor` trees.
+
+### Performance
+
+- Adopt `uppsala 0.12` compact-DOM APIs across XML parsing, SAML/metadata
+  deserialization, security guards, and MDQ aggregate selection: remove
+  `doc.element()` view-cache materialization across the workspace, use
+  pre-resolved namespace IDs with QName fallbacks for mutable documents, O(1)
+  `has_any_misc_kind` checks, fast 20-byte UTC timestamp parsing, and pre-sized
+  `XmlWriter` / stack-buffer serialization.
+- Cache reusable `DsigContext` / `EncContext` instances and add zero-DOM
+  streaming root-level enveloped signing and verification fast paths (backed by
+  `bergshamra 0.12.3`) with full nesting-depth, DTD, split-text, E91, and
+  namespace-scope guards.
+- `gamlastan-mdq`: store `Arc<CachedMetadata>` internally and walk the compact
+  DOM skeleton to deserialize only the requested `EntityDescriptor` from
+  federation aggregates.
+- `gamlastan-actix`: reuse a single parsed `uppsala::Document` across signature
+  verification and SAML deserialization in ACS/SLO handlers, and optimize
+  base64, URL, DEFLATE, and SOAP binding hot paths.
 
 ### Changed
 
