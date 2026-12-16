@@ -3,7 +3,7 @@
 // These functions simplify namespace-aware element lookup and attribute extraction
 // when deserializing SAML XML using the uppsala library.
 
-use chrono::{DateTime, Datelike, TimeDelta, TimeZone, Utc};
+use jiff::{SignedDuration, Timestamp};
 use uppsala::{Document, NodeId};
 
 use crate::xml::error::XmlError;
@@ -79,7 +79,7 @@ pub fn parse_datetime_attr(
     doc: &Document<'_>,
     node: NodeId,
     attr_name: &str,
-) -> Result<DateTime<Utc>, XmlError> {
+) -> Result<Timestamp, XmlError> {
     let value = required_attribute(doc, node, attr_name)?;
     parse_datetime(value)
 }
@@ -89,52 +89,63 @@ pub fn parse_optional_datetime_attr(
     doc: &Document<'_>,
     node: NodeId,
     attr_name: &str,
-) -> Result<Option<DateTime<Utc>>, XmlError> {
+) -> Result<Option<Timestamp>, XmlError> {
     match optional_attribute(doc, node, attr_name) {
         Some(value) => Ok(Some(parse_datetime(value)?)),
         None => Ok(None),
     }
 }
 
-/// Parse an xs:dateTime string into a chrono `DateTime<Utc>`.
-pub fn parse_datetime(s: &str) -> Result<DateTime<Utc>, XmlError> {
-    // Try RFC 3339 format first (most common in SAML)
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Ok(dt.with_timezone(&Utc));
-    }
-    // Try the common xs:dateTime format without timezone offset (assumed UTC)
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Ok(dt.and_utc());
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Ok(dt.and_utc());
+/// Parse an xs:dateTime string into a `jiff::Timestamp`.
+pub fn parse_datetime(s: &str) -> Result<Timestamp, XmlError> {
+    if !s.contains('[') && !s.contains(']') {
+        // Try RFC 3339 format first (most common in SAML)
+        if let Ok(ts) = s.parse::<Timestamp>() {
+            return Ok(ts);
+        }
+        // Try the common xs:dateTime format without timezone offset (assumed UTC)
+        if let Ok(tm) = jiff::fmt::strtime::parse("%Y-%m-%dT%H:%M:%S%.f", s) {
+            if let Ok(dt) = tm.to_datetime() {
+                if let Ok(ts) = jiff::tz::Offset::UTC.to_timestamp(dt) {
+                    return Ok(ts);
+                }
+            }
+        }
     }
     Err(XmlError::InvalidDateTime(s.to_string()))
 }
 
-/// Format a `DateTime<Utc>` as xs:dateTime string (ISO 8601 / RFC 3339).
-pub fn format_datetime(dt: &DateTime<Utc>) -> String {
-    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+/// Format a `jiff::Timestamp` as xs:dateTime string (ISO 8601 / RFC 3339).
+pub fn format_datetime(dt: &Timestamp) -> String {
+    dt.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-/// The last instant [`format_datetime`] writes as a valid `xs:dateTime`.
+/// The earliest instant [`format_datetime`] writes as a valid `xs:dateTime`
+/// (`0001-01-01T00:00:00Z`; XML Schema 1.0 has no year zero).
+pub(crate) fn first_wire_instant() -> Timestamp {
+    jiff::tz::Offset::UTC
+        .to_timestamp(jiff::civil::date(1, 1, 1).at(0, 0, 0, 0))
+        .expect("0001-01-01T00:00:00Z is a valid instant")
+}
+
+/// The last whole-second instant [`format_datetime`] writes as a valid `xs:dateTime`.
 ///
-/// `chrono` has dates far past year 9999, but it formats them as `+262142-12-31...`,
-/// which is not an `xs:dateTime` and which [`parse_datetime`] rejects. A date that
-/// is going into a document must therefore stay within years 0001-9999.
-pub(crate) fn latest_wire_instant() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59)
-        .single()
-        .expect("9999-12-31T23:59:59Z is a valid instant")
+/// `jiff::Timestamp::MAX` ends at `9999-12-30T22:00:00.999999999Z`, so the last
+/// whole-second UTC instant representable on the wire is `9999-12-30T22:00:00Z`.
+pub(crate) fn latest_wire_instant() -> Timestamp {
+    Timestamp::from_second(Timestamp::MAX.as_second())
+        .expect("9999-12-30T22:00:00Z is a valid instant")
 }
 
 /// `start + length`, if the result can be written as an `xs:dateTime` (years
 /// 0001-9999; XML Schema 1.0 has no year zero). `None` for an overflow, an
-/// underflow, or a date `chrono` has but the wire format cannot carry.
-pub(crate) fn checked_wire_add(start: DateTime<Utc>, length: TimeDelta) -> Option<DateTime<Utc>> {
+/// underflow, or a date `jiff` has (year 0 or negative years) that the wire
+/// format cannot carry.
+pub(crate) fn checked_wire_add(start: Timestamp, length: SignedDuration) -> Option<Timestamp> {
     start
-        .checked_add_signed(length)
-        .filter(|date| (1..=9999).contains(&date.year()))
+        .checked_add(length)
+        .ok()
+        .filter(|ts| *ts >= first_wire_instant() && *ts <= latest_wire_instant())
 }
 
 /// Parse an optional boolean attribute value.
@@ -258,22 +269,19 @@ mod tests {
 
     #[test]
     fn test_parse_datetime_rfc3339() {
-        let dt = parse_datetime("2024-01-15T10:30:00Z").unwrap();
+        let dt = jiff::tz::Offset::UTC.to_datetime(parse_datetime("2024-01-15T10:30:00Z").unwrap());
         assert_eq!(dt.year(), 2024);
         assert_eq!(dt.month(), 1);
         assert_eq!(dt.day(), 15);
     }
 
-    use chrono::Datelike;
-
     #[test]
     fn test_parse_datetime_with_offset() {
-        let dt = parse_datetime("2024-01-15T10:30:00+01:00").unwrap();
+        let dt =
+            jiff::tz::Offset::UTC.to_datetime(parse_datetime("2024-01-15T10:30:00+01:00").unwrap());
         // Converted to UTC: 09:30
         assert_eq!(dt.hour(), 9);
     }
-
-    use chrono::Timelike;
 
     #[test]
     fn test_parse_datetime_invalid() {
@@ -328,25 +336,29 @@ mod tests {
 
     #[test]
     fn checked_wire_add_stays_within_years_1_to_9999() {
-        let first = Utc.with_ymd_and_hms(1, 1, 1, 0, 0, 0).single().unwrap();
+        let first = first_wire_instant();
         let last = latest_wire_instant();
-        let one = TimeDelta::seconds(1);
+        let one = SignedDuration::from_secs(1);
 
         // Both edges are writable; one step outside either is not.
-        assert_eq!(checked_wire_add(first, TimeDelta::zero()), Some(first));
-        assert_eq!(checked_wire_add(last, TimeDelta::zero()), Some(last));
-        assert_eq!(checked_wire_add(last, one), None, "year 10000");
-        // XML Schema 1.0 has no year zero, though `chrono` does.
-        let year_zero = first - one;
-        assert_eq!(year_zero.year(), 0);
-        assert_eq!(checked_wire_add(first, -one), None, "year 0000");
-        // Beyond what `chrono` holds at all.
+        assert_eq!(checked_wire_add(first, SignedDuration::ZERO), Some(first));
+        assert_eq!(checked_wire_add(last, SignedDuration::ZERO), Some(last));
         assert_eq!(
-            checked_wire_add(last, TimeDelta::seconds(9_000_000_000_000)),
+            checked_wire_add(last, one),
+            None,
+            "past latest wire instant"
+        );
+        // XML Schema 1.0 has no year zero, though `jiff` does.
+        let year_zero = first - one;
+        assert_eq!(jiff::tz::Offset::UTC.to_datetime(year_zero).year(), 0);
+        assert_eq!(checked_wire_add(first, -one), None, "year 0000");
+        // Beyond what `jiff` holds at all.
+        assert_eq!(
+            checked_wire_add(last, SignedDuration::from_secs(9_000_000_000_000)),
             None
         );
         assert_eq!(
-            checked_wire_add(first, TimeDelta::seconds(-9_000_000_000_000)),
+            checked_wire_add(first, SignedDuration::from_secs(-9_000_000_000_000)),
             None
         );
     }

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use gamlastan::core::namespace::SAML_METADATA_NS;
 use gamlastan::crypto::{SamlVerifier, VerifyResult};
@@ -19,13 +19,13 @@ use crate::transform::parse_xs_duration;
 
 /// An entity selected from an aggregate, paired with the cache hints
 /// accumulated from the enclosing `EntitiesDescriptor` layers.
-type SelectedEntity = (EntityDescriptor, Option<Duration>, Option<DateTime<Utc>>);
+type SelectedEntity = (EntityDescriptor, Option<Duration>, Option<Timestamp>);
 
 /// A resolved entity plus the cache hints carried by the document.
 pub(crate) struct Resolved {
     pub entity: EntityDescriptor,
     pub cache_duration: Option<Duration>,
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
 }
 
 /// Parse `xml`, verify (when `trust` has certs), select `requested_entity_id`
@@ -40,7 +40,7 @@ pub(crate) fn parse_verify_select(
     trust: &Trust,
     required_role: RequiredRole,
     allow_unverified: bool,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Resolved, MdqError> {
     let doc = gamlastan::xml::parse_secure_metadata(xml)
         .map_err(|e| MdqError::Parse(XmlError::ParseError(e)))?;
@@ -87,7 +87,7 @@ fn select_entity(
     entities: &EntitiesDescriptorRef<'_>,
     requested_entity_id: &str,
     inherited_cache_duration: Option<Duration>,
-    inherited_valid_until: Option<DateTime<Utc>>,
+    inherited_valid_until: Option<Timestamp>,
 ) -> Result<Option<SelectedEntity>, MdqError> {
     let aggregate_cache_duration = combine_duration(
         inherited_cache_duration,
@@ -128,8 +128,8 @@ fn finish(
     requested_entity_id: &str,
     required_role: RequiredRole,
     parent_cache_duration: Option<Duration>,
-    parent_valid_until: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
+    parent_valid_until: Option<Timestamp>,
+    now: Timestamp,
 ) -> Result<Resolved, MdqError> {
     // The signature only attests that the federation vouches for this document,
     // not that it is the answer to *this* query. Bind request to response so an
@@ -169,10 +169,7 @@ fn combine_duration(left: Option<Duration>, right: Option<Duration>) -> Option<D
     }
 }
 
-fn combine_valid_until(
-    left: Option<DateTime<Utc>>,
-    right: Option<DateTime<Utc>>,
-) -> Option<DateTime<Utc>> {
+fn combine_valid_until(left: Option<Timestamp>, right: Option<Timestamp>) -> Option<Timestamp> {
     match (left, right) {
         (Some(left), Some(right)) => Some(if left <= right { left } else { right }),
         (Some(left), None) => Some(left),
@@ -181,14 +178,11 @@ fn combine_valid_until(
     }
 }
 
-fn reject_if_expired(
-    valid_until: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> Result<(), MdqError> {
+fn reject_if_expired(valid_until: Option<Timestamp>, now: Timestamp) -> Result<(), MdqError> {
     if let Some(valid_until) = valid_until {
         if now >= valid_until {
             return Err(MdqError::Metadata(MetadataError::Expired(
-                valid_until.to_rfc3339(),
+                valid_until.to_string(),
             )));
         }
     }

@@ -6,7 +6,7 @@
 // - Change identifier value (not format, per E12)
 // - Terminate use of an identifier
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 use crate::core::assertion::issuer::Issuer;
 use crate::core::assertion::name_id::{NameId, NameIdOrEncryptedId};
@@ -30,7 +30,7 @@ pub fn create_change_name_id_request(
     ManageNameIdRequest {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: destination.map(|s| s.to_string()),
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),
@@ -49,7 +49,7 @@ pub fn create_terminate_name_id_request(
     ManageNameIdRequest {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: destination.map(|s| s.to_string()),
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),
@@ -69,7 +69,7 @@ pub fn create_manage_name_id_response(
     ManageNameIdResponse {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: destination.map(|s| s.to_string()),
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),

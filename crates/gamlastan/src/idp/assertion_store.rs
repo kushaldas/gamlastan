@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::authn::AuthnStatement;
 use crate::core::assertion::issuer::Issuer;
@@ -162,7 +162,7 @@ pub fn get_authn_statements(
     name_id_value: &str,
     session_index: Option<&str>,
     requested_context_class_refs: &[String],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Vec<AuthnStatement>, StoreError> {
     let assertions = store.assertions_for_subject(name_id_value)?;
     if assertions
@@ -215,7 +215,7 @@ fn success_response(
     idp_entity_id: &str,
     in_response_to: &str,
     assertions: Vec<Assertion>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Response {
     Response {
         base: ResponseBase {
@@ -237,7 +237,7 @@ fn success_response(
 fn no_authn_context_response(
     idp_entity_id: &str,
     in_response_to: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Response {
     Response {
         base: ResponseBase {
@@ -278,7 +278,7 @@ pub fn create_assertion_id_request_response(
     store: &dyn AssertionStore,
     request: &AssertionIdRequest,
     idp_entity_id: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Response, StoreError> {
     let mut assertions = Vec::with_capacity(request.assertion_id_refs.len());
     for id_ref in &request.assertion_id_refs {
@@ -334,7 +334,7 @@ pub fn create_authn_query_response(
     store: &dyn AssertionStore,
     query: &AuthnQuery,
     idp_entity_id: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Response, StoreError> {
     let Some(NameIdOrEncryptedId::NameId(name_id)) = &query.subject.name_id else {
         return Ok(no_authn_context_response(idp_entity_id, &query.id, now));
@@ -408,7 +408,7 @@ mod tests {
         Assertion {
             id: id.to_string(),
             version: SamlVersion::V2_0,
-            issue_instant: Utc::now(),
+            issue_instant: Timestamp::now(),
             issuer: Issuer::entity(IDP),
             has_signature: false,
             subject: Some(Subject {
@@ -416,15 +416,15 @@ mod tests {
                 subject_confirmations: vec![],
             }),
             conditions: Some(crate::core::assertion::conditions::Conditions {
-                not_before: Some(Utc::now() - chrono::TimeDelta::minutes(1)),
-                not_on_or_after: Some(Utc::now() + chrono::TimeDelta::minutes(5)),
+                not_before: Some(Timestamp::now() - jiff::SignedDuration::from_mins(1)),
+                not_on_or_after: Some(Timestamp::now() + jiff::SignedDuration::from_mins(5)),
                 audience_restrictions: vec![],
                 one_time_use: false,
                 proxy_restriction: None,
             }),
             advice: None,
             authn_statements: vec![AuthnStatement {
-                authn_instant: Utc::now(),
+                authn_instant: Timestamp::now(),
                 session_index: Some(session_index.to_string()),
                 session_not_on_or_after: None,
                 subject_locality: None,
@@ -506,7 +506,7 @@ mod tests {
         let request =
             create_assertion_id_request("https://sp.example.com", vec!["_a1".to_string()], None);
         let response =
-            create_assertion_id_request_response(&store, &request, IDP, Utc::now()).unwrap();
+            create_assertion_id_request_response(&store, &request, IDP, Timestamp::now()).unwrap();
         assert!(response.base.status.is_success());
         assert_eq!(response.assertions.len(), 1);
         assert_eq!(response.assertions[0].id, "_a1");
@@ -525,7 +525,7 @@ mod tests {
             None,
         );
         let response =
-            create_assertion_id_request_response(&store, &request, IDP, Utc::now()).unwrap();
+            create_assertion_id_request_response(&store, &request, IDP, Timestamp::now()).unwrap();
         assert!(!response.base.status.is_success());
         assert_eq!(
             response.base.status.status_code.value,
@@ -561,7 +561,7 @@ mod tests {
             None,
             None,
         );
-        let response = create_authn_query_response(&store, &query, IDP, Utc::now()).unwrap();
+        let response = create_authn_query_response(&store, &query, IDP, Timestamp::now()).unwrap();
         assert!(response.base.status.is_success());
         assert_eq!(response.assertions[0].authn_statements.len(), 2);
 
@@ -573,7 +573,7 @@ mod tests {
             None,
             None,
         );
-        let response = create_authn_query_response(&store, &query, IDP, Utc::now()).unwrap();
+        let response = create_authn_query_response(&store, &query, IDP, Timestamp::now()).unwrap();
         let stmts = &response.assertions[0].authn_statements;
         assert_eq!(stmts.len(), 1);
         assert_eq!(
@@ -586,7 +586,7 @@ mod tests {
     fn test_authn_query_no_match_is_no_authn_context() {
         let store = InMemoryAssertionStore::new();
         let query = create_authn_query("https://sp.example.com", &name_id("bob"), None, None, None);
-        let response = create_authn_query_response(&store, &query, IDP, Utc::now()).unwrap();
+        let response = create_authn_query_response(&store, &query, IDP, Timestamp::now()).unwrap();
         assert!(!response.base.status.is_success());
         let sub = response
             .base
@@ -609,7 +609,7 @@ mod tests {
             constants::AUTHN_CONTEXT_PASSWORD,
         );
         expired.conditions.as_mut().unwrap().not_on_or_after =
-            Some(Utc::now() - chrono::TimeDelta::seconds(1));
+            Some(Timestamp::now() - jiff::SignedDuration::from_secs(1));
         store.store_assertion(expired).unwrap();
         let query = create_authn_query(
             "https://sp.example.com",
@@ -618,7 +618,7 @@ mod tests {
             None,
             None,
         );
-        let response = create_authn_query_response(&store, &query, IDP, Utc::now()).unwrap();
+        let response = create_authn_query_response(&store, &query, IDP, Timestamp::now()).unwrap();
         assert!(!response.base.status.is_success());
         assert!(response.assertions.is_empty());
     }
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn a_store_that_answers_for_the_wrong_subject_is_refused() {
         let store = misindexed();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let err = get_authn_statements(&store, "mallory", None, &[], now).unwrap_err();
         assert!(
             err.to_string().contains("not for the requested subject"),
@@ -691,8 +691,8 @@ mod tests {
         let store = misindexed();
         let request =
             create_assertion_id_request("https://sp.example.com", vec!["_other".to_string()], None);
-        let err =
-            create_assertion_id_request_response(&store, &request, IDP, Utc::now()).unwrap_err();
+        let err = create_assertion_id_request_response(&store, &request, IDP, Timestamp::now())
+            .unwrap_err();
         assert!(err.to_string().contains("different assertion"), "{err}");
     }
 }

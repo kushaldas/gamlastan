@@ -6,7 +6,7 @@
 //! the signing certificate - for assertion-only and for assertion+response.
 
 use base64::Engine;
-use chrono::Utc;
+use jiff::Timestamp;
 
 use gamlastan::core::assertion::name_id::NameId;
 use gamlastan::core::constants;
@@ -92,7 +92,7 @@ fn signs_assertion_and_verifies() {
     let signed = create_signed_response(
         &sample_options(),
         &sample_name_id(),
-        ResponseTimes::at(Utc::now()),
+        ResponseTimes::at(Timestamp::now()),
         &signer(),
         &cert_b64,
         true,  // sign assertion
@@ -130,7 +130,7 @@ fn signs_response_and_assertion_and_verifies() {
     let signed = create_signed_response(
         &sample_options(),
         &sample_name_id(),
-        ResponseTimes::at(Utc::now()),
+        ResponseTimes::at(Timestamp::now()),
         &signer(),
         &cert_b64,
         true, // sign assertion
@@ -175,7 +175,7 @@ fn signs_with_requested_algorithms_and_verifies() {
     let response = create_response(
         &sample_options(),
         &sample_name_id(),
-        ResponseTimes::at(Utc::now()),
+        ResponseTimes::at(Timestamp::now()),
     );
     let response_id = response.base.id.clone();
     let assertion_id = response.assertions[0].id.clone();
@@ -236,7 +236,7 @@ fn sign_and_verify_ecdsa(method: SignatureMethod, digest: DigestMethod, cert: &s
     let response = create_response(
         &sample_options(),
         &sample_name_id(),
-        ResponseTimes::at(Utc::now()),
+        ResponseTimes::at(Timestamp::now()),
     );
     let response_id = response.base.id.clone();
     let assertion_id = response.assertions[0].id.clone();

@@ -15,7 +15,7 @@
 //! This layer validates decrypted assertions only. A response carrying only
 //! `EncryptedAssertion` elements must be decrypted before validation.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::core::assertion::types::Assertion;
 use crate::core::constants::{CM_BEARER, NAMEID_ENTITY, NAMEID_PERSISTENT};
@@ -66,7 +66,7 @@ pub struct ValidationParams<'a> {
     /// Current proxy depth (for ProxyRestriction check).
     pub current_proxy_depth: u32,
     /// The current time (allows injection for testing).
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
 }
 
 /// The assertion validator implements the original 32-check validation
@@ -725,35 +725,31 @@ impl<'a> AssertionValidator<'a> {
             // skew, so retain its ID for that entire acceptance window too.
             // Otherwise a replay just after the raw NotOnOrAfter would be
             // accepted while validation still considers the assertion valid.
-            let skew = TimeDelta::try_seconds(
+            let skew = SignedDuration::from_secs(
                 i64::try_from(self.config.clock_skew_seconds).unwrap_or(i64::MAX),
-            )
-            .unwrap_or(TimeDelta::MAX);
-            let max_age = TimeDelta::try_seconds(
+            );
+            let max_age = SignedDuration::from_secs(
                 i64::try_from(self.config.max_assertion_age_seconds).unwrap_or(i64::MAX),
-            )
-            .unwrap_or(TimeDelta::MAX);
-            let latest_accepted_issue_instant = params
-                .now
-                .checked_add_signed(skew)
-                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            );
+            let latest_accepted_issue_instant =
+                params.now.checked_add(skew).unwrap_or(Timestamp::MAX);
             let age_expiry = assertion
                 .issue_instant
                 .min(latest_accepted_issue_instant)
-                .checked_add_signed(max_age)
+                .checked_add(max_age)
                 // `is_within_age_limit` compares whole seconds, so an
                 // assertion can remain acceptable for almost one more second
                 // beyond the nominal maximum age.
-                .and_then(|expiry| expiry.checked_add_signed(TimeDelta::seconds(1)))
-                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+                .and_then(|expiry| expiry.checked_add(SignedDuration::from_secs(1)))
+                .unwrap_or(Timestamp::MAX);
             let expiry = match assertion
                 .conditions
                 .as_ref()
                 .and_then(|c| c.not_on_or_after)
             {
                 Some(expiry) => expiry
-                    .checked_add_signed(skew)
-                    .unwrap_or(DateTime::<Utc>::MAX_UTC)
+                    .checked_add(skew)
+                    .unwrap_or(Timestamp::MAX)
                     .min(age_expiry),
                 None => age_expiry,
             };
@@ -955,18 +951,11 @@ impl<'a> AssertionValidator<'a> {
     }
 
     /// Validate assertion age against the configured maximum.
-    pub fn check_assertion_age(
-        &self,
-        issue_instant: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> ValidationCheck {
-        let skew = TimeDelta::try_seconds(
+    pub fn check_assertion_age(&self, issue_instant: Timestamp, now: Timestamp) -> ValidationCheck {
+        let skew = SignedDuration::from_secs(
             i64::try_from(self.config.clock_skew_seconds).unwrap_or(i64::MAX),
-        )
-        .unwrap_or(TimeDelta::MAX);
-        let latest_accepted = now
-            .checked_add_signed(skew)
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        );
+        let latest_accepted = now.checked_add(skew).unwrap_or(Timestamp::MAX);
         if issue_instant > latest_accepted {
             ValidationCheck::fail(
                 35,
@@ -1005,16 +994,16 @@ mod tests {
     use crate::core::protocol::status::Status;
     use crate::security::name_id::InMemoryPersistentIdStore;
     use crate::security::replay::InMemoryReplayCache;
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
     use std::sync::Mutex;
 
     #[derive(Default)]
     struct RecordingReplayCache {
-        expiry: Mutex<Option<DateTime<Utc>>>,
+        expiry: Mutex<Option<Timestamp>>,
     }
 
     impl ReplayCache for RecordingReplayCache {
-        fn check_and_insert(&self, _id: &str, expiry: DateTime<Utc>) -> bool {
+        fn check_and_insert(&self, _id: &str, expiry: Timestamp) -> bool {
             *self.expiry.lock().unwrap() = Some(expiry);
             true
         }
@@ -1022,7 +1011,7 @@ mod tests {
         fn cleanup(&self) {}
     }
 
-    fn make_valid_response(now: chrono::DateTime<Utc>) -> Response {
+    fn make_valid_response(now: Timestamp) -> Response {
         Response {
             base: ResponseBase {
                 id: "_resp_123".to_string(),
@@ -1054,7 +1043,7 @@ mod tests {
                         name_id: None,
                         subject_confirmation_data: Some(SubjectConfirmationData {
                             not_before: None,
-                            not_on_or_after: Some(now + TimeDelta::seconds(300)),
+                            not_on_or_after: Some(now + SignedDuration::from_secs(300)),
                             recipient: Some("https://sp.example.com/acs".to_string()),
                             in_response_to: Some("_req_456".to_string()),
                             address: None,
@@ -1063,8 +1052,8 @@ mod tests {
                     }],
                 }),
                 conditions: Some(Conditions {
-                    not_before: Some(now - TimeDelta::seconds(60)),
-                    not_on_or_after: Some(now + TimeDelta::seconds(300)),
+                    not_before: Some(now - SignedDuration::from_secs(60)),
+                    not_on_or_after: Some(now + SignedDuration::from_secs(300)),
                     audience_restrictions: vec![AudienceRestriction {
                         audiences: vec!["https://sp.example.com".to_string()],
                     }],
@@ -1075,7 +1064,7 @@ mod tests {
                 authn_statements: vec![AuthnStatement {
                     authn_instant: now,
                     session_index: Some("_session_001".to_string()),
-                    session_not_on_or_after: Some(now + TimeDelta::seconds(3600)),
+                    session_not_on_or_after: Some(now + SignedDuration::from_secs(3600)),
                     subject_locality: None,
                     authn_context: AuthnContext {
                         authn_context_class_ref: Some(
@@ -1092,7 +1081,7 @@ mod tests {
         }
     }
 
-    fn make_params(now: chrono::DateTime<Utc>) -> ValidationParams<'static> {
+    fn make_params(now: Timestamp) -> ValidationParams<'static> {
         ValidationParams {
             received_url: "https://sp.example.com/acs",
             expected_idp_entity_id: "https://idp.example.com",
@@ -1111,7 +1100,7 @@ mod tests {
 
     #[test]
     fn test_valid_response_passes_all_checks() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1132,7 +1121,7 @@ mod tests {
 
     #[test]
     fn test_response_signature_does_not_satisfy_required_assertion_signature() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig::default();
         let validator = AssertionValidator::new(&config);
         let mut response = make_valid_response(now);
@@ -1155,7 +1144,7 @@ mod tests {
 
     #[test]
     fn test_required_assertion_signature_accepts_direct_verified_assertion_id() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig::default();
         let replay_cache = InMemoryReplayCache::new();
         let validator = AssertionValidator::new(&config).with_replay_cache(&replay_cache);
@@ -1178,7 +1167,7 @@ mod tests {
 
     #[test]
     fn test_response_status_must_be_success() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1197,7 +1186,7 @@ mod tests {
 
     #[test]
     fn test_response_must_contain_assertion() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1216,7 +1205,7 @@ mod tests {
 
     #[test]
     fn test_encrypted_only_response_reports_decrypt_needed() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1249,7 +1238,7 @@ mod tests {
 
     #[test]
     fn test_destination_mismatch() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1266,7 +1255,7 @@ mod tests {
 
     #[test]
     fn test_issuer_mismatch() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1283,7 +1272,7 @@ mod tests {
 
     #[test]
     fn test_audience_restriction_failed() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1306,7 +1295,7 @@ mod tests {
 
     #[test]
     fn test_expired_assertion() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1318,7 +1307,7 @@ mod tests {
             .conditions
             .as_mut()
             .unwrap()
-            .not_on_or_after = Some(now - TimeDelta::seconds(600));
+            .not_on_or_after = Some(now - SignedDuration::from_secs(600));
         let params = make_params(now);
 
         let result = validator.validate_response(&response, &params);
@@ -1328,7 +1317,7 @@ mod tests {
 
     #[test]
     fn test_missing_conditions_fails_audience_and_expiry() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1346,7 +1335,7 @@ mod tests {
 
     #[test]
     fn test_missing_bearer_not_on_or_after_fails() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1371,7 +1360,7 @@ mod tests {
 
     #[test]
     fn test_replay_detection() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1393,7 +1382,7 @@ mod tests {
 
     #[test]
     fn test_bearer_not_before_present() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1409,7 +1398,7 @@ mod tests {
             .subject_confirmation_data
             .as_mut()
             .unwrap()
-            .not_before = Some(now - TimeDelta::seconds(60));
+            .not_before = Some(now - SignedDuration::from_secs(60));
         let params = make_params(now);
 
         let result = validator.validate_response(&response, &params);
@@ -1419,7 +1408,7 @@ mod tests {
 
     #[test]
     fn test_in_response_to_mismatch() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1439,7 +1428,7 @@ mod tests {
         // Finding #9 regression: a response that carries InResponseTo but for
         // which we have no outstanding request (tracker miss / expired) must NOT
         // be accepted as an unsolicited response.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1466,7 +1455,7 @@ mod tests {
     fn test_conditions_without_audience_restriction_rejected() {
         // Finding #15 regression: Conditions present but with no
         // AudienceRestriction must fail check 11 (fail closed for SP validation).
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1490,7 +1479,7 @@ mod tests {
 
     #[test]
     fn test_no_authn_statement() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1507,7 +1496,7 @@ mod tests {
 
     #[test]
     fn test_relay_state_too_long() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1530,7 +1519,7 @@ mod tests {
 
     #[test]
     fn test_relay_state_xss() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1552,7 +1541,7 @@ mod tests {
 
     #[test]
     fn test_recipient_mismatch() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1577,7 +1566,7 @@ mod tests {
 
     #[test]
     fn test_session_expired() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1585,7 +1574,7 @@ mod tests {
         let validator = AssertionValidator::new(&config);
         let mut response = make_valid_response(now);
         response.assertions[0].authn_statements[0].session_not_on_or_after =
-            Some(now - TimeDelta::seconds(600));
+            Some(now - SignedDuration::from_secs(600));
         let params = make_params(now);
 
         let result = validator.validate_response(&response, &params);
@@ -1595,7 +1584,7 @@ mod tests {
 
     #[test]
     fn test_validate_response_simple_ok() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1612,7 +1601,7 @@ mod tests {
 
     #[test]
     fn test_validate_response_simple_err() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1630,7 +1619,7 @@ mod tests {
 
     #[test]
     fn test_unsolicited_response() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             allow_unsolicited_responses: true,
@@ -1662,7 +1651,7 @@ mod tests {
 
     #[test]
     fn unsolicited_response_is_rejected_by_default() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1699,7 +1688,7 @@ mod tests {
 
     #[test]
     fn replay_entry_covers_the_accepted_clock_skew_window() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             clock_skew_seconds: 180,
@@ -1712,7 +1701,7 @@ mod tests {
             .conditions
             .as_mut()
             .unwrap()
-            .not_on_or_after = Some(now - TimeDelta::seconds(1));
+            .not_on_or_after = Some(now - SignedDuration::from_secs(1));
         let params = make_params(now);
 
         let first = validator.validate_response(&response, &params);
@@ -1726,8 +1715,8 @@ mod tests {
 
     #[test]
     fn replay_fallback_covers_future_issue_instant_age_window() {
-        let now = Utc::now();
-        let issue_instant = now + TimeDelta::seconds(30);
+        let now = Timestamp::now();
+        let issue_instant = now + SignedDuration::from_secs(30);
         let config = SecurityConfig {
             require_signed_assertions: false,
             max_assertion_age_seconds: 60,
@@ -1747,13 +1736,13 @@ mod tests {
         assert!(result.is_valid());
         assert_eq!(
             *replay_cache.expiry.lock().unwrap(),
-            Some(issue_instant + TimeDelta::seconds(61))
+            Some(issue_instant + SignedDuration::from_secs(61))
         );
     }
 
     #[test]
     fn replay_conditions_expiry_is_capped_by_assertion_age() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             clock_skew_seconds: 180,
@@ -1764,7 +1753,7 @@ mod tests {
         let validator = AssertionValidator::new(&config).with_replay_cache(&replay_cache);
         let mut response = make_valid_response(now);
         let assertion = &mut response.assertions[0];
-        assertion.conditions.as_mut().unwrap().not_on_or_after = Some(DateTime::<Utc>::MAX_UTC);
+        assertion.conditions.as_mut().unwrap().not_on_or_after = Some(Timestamp::MAX);
         let params = make_params(now);
         let mut result = ValidationResult::new();
 
@@ -1773,13 +1762,13 @@ mod tests {
         assert!(result.is_valid());
         assert_eq!(
             *replay_cache.expiry.lock().unwrap(),
-            Some(now + TimeDelta::seconds(61))
+            Some(now + SignedDuration::from_secs(61))
         );
     }
 
     #[test]
     fn replay_long_finite_conditions_expiry_is_capped_by_assertion_age() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             clock_skew_seconds: 180,
@@ -1790,7 +1779,8 @@ mod tests {
         let validator = AssertionValidator::new(&config).with_replay_cache(&replay_cache);
         let mut response = make_valid_response(now);
         let assertion = &mut response.assertions[0];
-        assertion.conditions.as_mut().unwrap().not_on_or_after = Some(now + TimeDelta::days(365));
+        assertion.conditions.as_mut().unwrap().not_on_or_after =
+            Some(now + SignedDuration::from_hours(24 * 365));
         let params = make_params(now);
         let mut result = ValidationResult::new();
 
@@ -1799,14 +1789,14 @@ mod tests {
         assert!(result.is_valid());
         assert_eq!(
             *replay_cache.expiry.lock().unwrap(),
-            Some(now + TimeDelta::seconds(61))
+            Some(now + SignedDuration::from_secs(61))
         );
     }
 
     #[test]
     fn replay_age_cap_uses_the_assertions_actual_issue_instant() {
-        let now = Utc::now();
-        let issue_instant = now - TimeDelta::seconds(59);
+        let now = Timestamp::now();
+        let issue_instant = now - SignedDuration::from_secs(59);
         let config = SecurityConfig {
             require_signed_assertions: false,
             max_assertion_age_seconds: 60,
@@ -1817,7 +1807,8 @@ mod tests {
         let mut response = make_valid_response(now);
         let assertion = &mut response.assertions[0];
         assertion.issue_instant = issue_instant;
-        assertion.conditions.as_mut().unwrap().not_on_or_after = Some(now + TimeDelta::days(365));
+        assertion.conditions.as_mut().unwrap().not_on_or_after =
+            Some(now + SignedDuration::from_hours(24 * 365));
         let params = make_params(now);
         let mut result = ValidationResult::new();
 
@@ -1826,13 +1817,13 @@ mod tests {
         assert!(result.is_valid());
         assert_eq!(
             *replay_cache.expiry.lock().unwrap(),
-            Some(issue_instant + TimeDelta::seconds(61))
+            Some(issue_instant + SignedDuration::from_secs(61))
         );
     }
 
     #[test]
     fn replay_short_conditions_expiry_remains_authoritative() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             clock_skew_seconds: 5,
@@ -1843,7 +1834,8 @@ mod tests {
         let validator = AssertionValidator::new(&config).with_replay_cache(&replay_cache);
         let mut response = make_valid_response(now);
         let assertion = &mut response.assertions[0];
-        assertion.conditions.as_mut().unwrap().not_on_or_after = Some(now + TimeDelta::seconds(10));
+        assertion.conditions.as_mut().unwrap().not_on_or_after =
+            Some(now + SignedDuration::from_secs(10));
         let params = make_params(now);
         let mut result = ValidationResult::new();
 
@@ -1852,13 +1844,13 @@ mod tests {
         assert!(result.is_valid());
         assert_eq!(
             *replay_cache.expiry.lock().unwrap(),
-            Some(now + TimeDelta::seconds(15))
+            Some(now + SignedDuration::from_secs(15))
         );
     }
 
     #[test]
     fn rejected_far_future_assertion_cannot_pin_replay_state_indefinitely() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             clock_skew_seconds: 180,
@@ -1869,7 +1861,7 @@ mod tests {
         let validator = AssertionValidator::new(&config).with_replay_cache(&replay_cache);
         let mut response = make_valid_response(now);
         let assertion = &mut response.assertions[0];
-        assertion.issue_instant = DateTime::<Utc>::MAX_UTC;
+        assertion.issue_instant = Timestamp::MAX;
         assertion.conditions.as_mut().unwrap().not_on_or_after = None;
         let params = make_params(now);
         let mut result = ValidationResult::new();
@@ -1879,7 +1871,7 @@ mod tests {
         assert!(result.is_valid());
         assert_eq!(
             *replay_cache.expiry.lock().unwrap(),
-            Some(now + TimeDelta::seconds(241))
+            Some(now + SignedDuration::from_secs(241))
         );
         assert!(
             !validator
@@ -1890,7 +1882,7 @@ mod tests {
 
     #[test]
     fn test_address_check_enabled() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             check_client_address: true,
@@ -1920,7 +1912,7 @@ mod tests {
 
     #[test]
     fn test_ds_object_in_response_signature() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             ..SecurityConfig::default()
@@ -1943,27 +1935,27 @@ mod tests {
 
     #[test]
     fn test_assertion_age_check() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig::default();
         let validator = AssertionValidator::new(&config);
 
-        let recent = now - TimeDelta::seconds(60);
+        let recent = now - SignedDuration::from_secs(60);
         assert!(validator.check_assertion_age(recent, now).passed);
 
-        let old = now - TimeDelta::seconds(600);
+        let old = now - SignedDuration::from_secs(600);
         assert!(!validator.check_assertion_age(old, now).passed);
 
-        let within_skew = now + TimeDelta::seconds(120);
+        let within_skew = now + SignedDuration::from_secs(120);
         assert!(validator.check_assertion_age(within_skew, now).passed);
 
-        let beyond_skew = now + TimeDelta::seconds(181);
+        let beyond_skew = now + SignedDuration::from_secs(181);
         assert!(!validator.check_assertion_age(beyond_skew, now).passed);
     }
 
     /// Verifies that response validation executes and reports assertion-age check 35.
     #[test]
     fn test_assertion_age_is_enforced_during_response_validation() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             max_assertion_age_seconds: 60,
@@ -1972,7 +1964,7 @@ mod tests {
         let replay_cache = InMemoryReplayCache::new();
         let validator = AssertionValidator::new(&config).with_replay_cache(&replay_cache);
         let mut response = make_valid_response(now);
-        response.assertions[0].issue_instant = now - TimeDelta::minutes(2);
+        response.assertions[0].issue_instant = now - SignedDuration::from_mins(2);
         let result = validator.validate_response(&response, &make_params(now));
         assert!(result
             .failures()
@@ -1983,7 +1975,7 @@ mod tests {
     /// Verifies persistent-ID uniqueness is keyed by an application principal.
     #[test]
     fn persistent_id_uses_independent_application_principal() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = SecurityConfig {
             require_signed_assertions: false,
             enforce_persistent_id_uniqueness: true,

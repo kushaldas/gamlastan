@@ -72,6 +72,29 @@ fn hsm_signs_enveloped_and_redirect() {
     // --- Build the HSM-backed signer (private key stays on the token) ---------
     let provider = Pkcs11Provider::new(std::path::Path::new(&module)).expect("load PKCS#11 module");
     let session = provider.open_session(&pin).expect("open + login session");
+    // PQ mechanisms are explicitly outside this release's PKCS#11 scope.
+    use gamlastan::crypto::kryptering::{MlDsaVariant as M, SlhDsaVariant as H};
+    for algorithm in [
+        SignatureAlgorithm::MlDsa(M::MlDsa44),
+        SignatureAlgorithm::MlDsa(M::MlDsa65),
+        SignatureAlgorithm::MlDsa(M::MlDsa87),
+        SignatureAlgorithm::SlhDsa(H::Sha2_128s),
+        SignatureAlgorithm::SlhDsa(H::Sha2_128f),
+        SignatureAlgorithm::SlhDsa(H::Sha2_192s),
+        SignatureAlgorithm::SlhDsa(H::Sha2_192f),
+        SignatureAlgorithm::SlhDsa(H::Sha2_256s),
+        SignatureAlgorithm::SlhDsa(H::Sha2_256f),
+    ] {
+        assert!(
+            Pkcs11Signer::new(&session, &label, algorithm)
+                .and_then(|signer| gamlastan::crypto::kryptering::Signer::sign(
+                    &signer,
+                    b"PQC PKCS11 rejection test"
+                ))
+                .is_err(),
+            "PQC PKCS#11 must be rejected: {algorithm:?}"
+        );
+    }
     let pkcs11_signer = Pkcs11Signer::new(
         &session,
         &label,

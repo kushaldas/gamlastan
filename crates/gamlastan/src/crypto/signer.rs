@@ -9,8 +9,6 @@ use kryptering::{SignatureAlgorithm, Signer};
 use crate::crypto::algorithms::SignatureMethod;
 use crate::crypto::error::CryptoError;
 
-const DEFAULT_SIGNATURE_METHOD_URI: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
-
 /// SAML-specific signer that wraps bergshamra's XML Digital Signature support.
 ///
 /// Provides two signing modes:
@@ -109,48 +107,123 @@ impl SamlSigner {
         self.hsm_signer.is_some()
     }
 
-    /// Return the XML-DSig `SignatureMethod` URI to place in a signature template.
-    ///
-    /// File-based signing keeps the existing actix behavior of defaulting to
-    /// RSA-SHA256. HSM-backed signing derives the URI from the token signer's
-    /// configured algorithm so the template cannot advertise a mismatched
-    /// `SignatureMethod`.
+    /// The first private signing key is the active identity for every operation.
+    /// Algorithm negotiation must never select another identity from the manager.
+    fn active_key(&self) -> Result<&bergshamra_keys::Key, CryptoError> {
+        self.keys_manager
+            .keys()
+            .find(|key| {
+                matches!(key.usage, KeyUsage::Sign | KeyUsage::Any) && key.has_private_key()
+            })
+            .ok_or_else(|| CryptoError::KeyNotFound("No private signing key found".into()))
+    }
+
+    /// Derive the default method from the active key or injected signer.
+    /// PQ software keys use the W3C draft spelling by default.
     pub fn signature_method_uri(&self) -> Result<&'static str, CryptoError> {
+        use kryptering::{EcCurve as C, KeyAlgorithm as K};
         if let Some(signer) = &self.hsm_signer {
             return bergshamra_crypto::sign::kryptering_algorithm_uri(signer.algorithm())
                 .ok_or_else(|| {
-                    CryptoError::UnsupportedAlgorithm(
-                        "No XML-DSig SignatureMethod URI mapping exists for the configured HSM signer algorithm".to_string(),
-                    )
+                    CryptoError::UnsupportedAlgorithm("Unmapped injected signer algorithm".into())
                 });
         }
-
-        Ok(DEFAULT_SIGNATURE_METHOD_URI)
+        let algorithm = self.active_key()?.data.algorithm();
+        let method = match algorithm {
+            K::Rsa => SignatureMethod::RsaSha256,
+            K::Ec(C::P256) => SignatureMethod::EcdsaSha256,
+            K::Ec(C::P384) => SignatureMethod::EcdsaSha384,
+            K::Ec(C::P521) => SignatureMethod::EcdsaSha512,
+            K::PostQuantum(_) => *SignatureMethod::all()
+                .iter()
+                .find(|method| {
+                    method.is_post_quantum()
+                        && bergshamra_crypto::sign::key_algorithm_matches_signature_uri(
+                            method.uri(),
+                            algorithm,
+                        )
+                })
+                .ok_or_else(|| {
+                    CryptoError::UnsupportedAlgorithm(format!(
+                        "Unsupported signing key: {algorithm:?}"
+                    ))
+                })?,
+            _ => {
+                return Err(CryptoError::UnsupportedAlgorithm(format!(
+                    "Unsupported signing key: {algorithm:?}"
+                )))
+            }
+        };
+        Ok(method.uri())
     }
 
-    /// The `SignatureMethod` URI to use when `requested` asks for a particular
-    /// algorithm (`None` keeps [`signature_method_uri`](Self::signature_method_uri)).
-    ///
-    /// A key-backed signer can sign with any [`SignatureMethod`]; whether the
-    /// key suits it (an RSA key for `rsa-*`, an EC key for `ecdsa-*`) is
-    /// checked when signing. An HSM-backed signer can only sign with the
-    /// algorithm its token is configured for, so a different request is
-    /// refused here instead of failing later with a mismatched template.
+    /// Resolve a method without changing the active signing identity.
     pub fn signature_method_uri_for(
         &self,
         requested: Option<SignatureMethod>,
     ) -> Result<&'static str, CryptoError> {
-        let default = self.signature_method_uri()?;
-        match requested {
-            None => Ok(default),
-            Some(method) if self.hsm_signer.is_some() && method.uri() != default => {
-                Err(CryptoError::UnsupportedAlgorithm(format!(
-                    "signature method {} was requested, but the HSM signer is configured for {default}",
-                    method.uri()
-                )))
-            }
-            Some(method) => Ok(method.uri()),
+        let uri = match requested {
+            Some(method) => method.uri(),
+            None => self.signature_method_uri()?,
+        };
+        self.validate_signature_method(uri)?;
+        Ok(uri)
+    }
+
+    /// Check method/key compatibility before any cryptographic signing operation.
+    /// Equivalent PQ URI aliases are accepted; different parameter sets are not.
+    pub fn validate_signature_method(&self, uri: &str) -> Result<(), CryptoError> {
+        let compatible = if let Some(signer) = &self.hsm_signer {
+            bergshamra_crypto::sign::uri_matches_algorithm(uri, signer.algorithm())
+        } else {
+            let key = self.active_key()?;
+            // Enforce the supported software signing families even for a raw URI.
+            self.signature_method_uri()?;
+            bergshamra_crypto::sign::key_algorithm_matches_signature_uri(uri, key.data.algorithm())
+        };
+        if !compatible {
+            return Err(CryptoError::UnsupportedAlgorithm(format!(
+                "Signature method {uri} is incompatible with the active signer"
+            )));
         }
+        Ok(())
+    }
+
+    /// Validate the advertised certificate against the active signing identity.
+    /// Injected signers prove possession by signing a fixed, domain-specific challenge.
+    pub fn validate_certificate(&self, cert_der: &[u8]) -> Result<(), CryptoError> {
+        let cert = bergshamra_keys::loader::load_x509_cert_der(cert_der)?;
+        let uri = self.signature_method_uri()?;
+        self.validate_signature_method(uri)?;
+        if !bergshamra_crypto::sign::key_algorithm_matches_signature_uri(uri, cert.data.algorithm())
+        {
+            return Err(CryptoError::UnsupportedAlgorithm(
+                "Certificate algorithm does not match signer".into(),
+            ));
+        }
+        if self.hsm_signer.is_none() {
+            let active = self
+                .active_key()?
+                .to_spki_der()
+                .ok_or_else(|| CryptoError::KeyNotFound("Active key has no SPKI".into()))?;
+            if cert.to_spki_der().as_deref() != Some(active.as_slice()) {
+                return Err(CryptoError::VerificationFailed(
+                    "Certificate does not match active signing key".into(),
+                ));
+            }
+        } else {
+            let challenge = b"gamlastan signing context certificate possession check v1";
+            let signature = self.sign_redirect_query(challenge, uri)?;
+            let key = cert.to_signing_key()?.ok_or_else(|| {
+                CryptoError::KeyNotFound("Certificate has no verification key".into())
+            })?;
+            if !bergshamra_crypto::sign::from_uri(uri)?.verify(&key, challenge, &signature)? {
+                return Err(CryptoError::VerificationFailed(
+                    "Certificate does not match injected signer".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Sign a SAML message with an enveloped signature.
@@ -165,7 +238,57 @@ impl SamlSigner {
     /// the `<ds:X509Certificate>` content, because bergshamra-dsig does not
     /// populate `<ds:KeyInfo>` from the `KeysManager` on the HSM path.
     pub fn sign_enveloped(&self, xml_with_template: &str) -> Result<String, CryptoError> {
-        let mut ctx = DsigContext::new(self.keys_manager.clone());
+        let doc = uppsala::parse(xml_with_template)
+            .map_err(|e| CryptoError::VerificationFailed(e.to_string()))?;
+        let root = doc
+            .document_element()
+            .ok_or_else(|| CryptoError::VerificationFailed("Missing XML root".into()))?;
+        let is_dsig = |node, local_name| {
+            doc.element(node).is_some_and(|element| {
+                element.name.local_name == local_name
+                    && element.name.namespace_uri.as_deref()
+                        == Some("http://www.w3.org/2000/09/xmldsig#")
+            })
+        };
+        if let Some(signature) = std::iter::once(root)
+            .chain(doc.descendants(root))
+            .find(|&node| is_dsig(node, "Signature"))
+        {
+            let mut method = signature;
+            for local_name in ["SignedInfo", "SignatureMethod"] {
+                let mut children = doc
+                    .children_iter(method)
+                    .filter(|&child| is_dsig(child, local_name));
+                let child = children.next().ok_or_else(|| {
+                    CryptoError::VerificationFailed(format!(
+                        "Expected exactly one direct ds:{local_name} child"
+                    ))
+                })?;
+                if children.next().is_some() {
+                    return Err(CryptoError::VerificationFailed(format!(
+                        "Expected exactly one direct ds:{local_name} child"
+                    )));
+                }
+                method = child;
+            }
+            let uri = doc
+                .element(method)
+                .and_then(|element| element.get_attribute("Algorithm"))
+                .ok_or_else(|| {
+                    CryptoError::UnsupportedAlgorithm("Missing SignatureMethod Algorithm".into())
+                })?;
+            self.validate_signature_method(uri)?;
+            super::verifier::validate_pq_parameters(&doc, method, uri)?;
+        }
+        let mut manager = KeysManager::new();
+        if self.hsm_signer.is_none() {
+            let key = self.active_key()?;
+            if let Some(cert) = key.x509_chain.first() {
+                self.validate_certificate(cert)?;
+            }
+            manager.add_key(key.clone());
+        }
+        let mut ctx = DsigContext::new(manager);
         if let Some(signer) = &self.hsm_signer {
             ctx = ctx.with_hsm_signer(Box::new(SharedSigner(Arc::clone(signer))));
         }
@@ -191,15 +314,8 @@ impl SamlSigner {
         query_string: &[u8],
         algorithm_uri: &str,
     ) -> Result<Vec<u8>, CryptoError> {
+        self.validate_signature_method(algorithm_uri)?;
         if let Some(signer) = &self.hsm_signer {
-            let declared = bergshamra_crypto::sign::kryptering_algorithm_uri(signer.algorithm());
-            if declared != Some(algorithm_uri) {
-                return Err(CryptoError::UnsupportedAlgorithm(format!(
-                    "HSM signer algorithm (SigAlg {}) does not match requested SigAlg {}",
-                    declared.unwrap_or("<unmapped>"),
-                    algorithm_uri,
-                )));
-            }
             return signer
                 .sign(query_string)
                 .map_err(|e| CryptoError::HsmError(e.to_string()));
@@ -207,10 +323,7 @@ impl SamlSigner {
 
         let sig_alg = bergshamra_crypto::sign::from_uri(algorithm_uri)
             .map_err(CryptoError::BergshamraError)?;
-        let key = self
-            .keys_manager
-            .find_by_usage(KeyUsage::Sign)
-            .ok_or_else(|| CryptoError::KeyNotFound("No signing key found".to_string()))?;
+        let key = self.active_key()?;
         let signing_key = key
             .to_signing_key()
             .map_err(CryptoError::BergshamraError)?
@@ -250,18 +363,12 @@ mod tests {
     }
 
     #[test]
-    fn a_key_backed_signer_accepts_any_requested_method() {
+    fn an_empty_signer_rejects_defaults_and_overrides() {
         let signer = SamlSigner::new(KeysManager::new());
-        assert_eq!(
-            signer.signature_method_uri_for(None).unwrap(),
-            DEFAULT_SIGNATURE_METHOD_URI
-        );
-        assert_eq!(
-            signer
-                .signature_method_uri_for(Some(SignatureMethod::RsaSha512))
-                .unwrap(),
-            SignatureMethod::RsaSha512.uri()
-        );
+        assert!(signer.signature_method_uri_for(None).is_err());
+        assert!(signer
+            .signature_method_uri_for(Some(SignatureMethod::RsaSha512))
+            .is_err());
     }
 
     #[test]
@@ -283,6 +390,122 @@ mod tests {
         assert_eq!(
             signer.signature_method_uri_for(None).unwrap(),
             SignatureMethod::RsaSha256.uri()
+        );
+    }
+
+    struct StubSigner(SignatureAlgorithm);
+
+    impl Signer for StubSigner {
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.0
+        }
+        fn sign(&self, _data: &[u8]) -> kryptering::Result<Vec<u8>> {
+            Ok(vec![0u8; 64])
+        }
+    }
+
+    #[test]
+    fn sign_enveloped_validates_target_signature_method_not_extension_decoy() {
+        let rsa_signer = SamlSigner::with_hsm_signer(
+            KeysManager::new(),
+            Arc::new(StubSigner(SignatureAlgorithm::RsaPkcs1v15(
+                kryptering::HashAlgorithm::Sha256,
+            ))),
+        );
+
+        // An earlier ds:SignatureMethod in an extension with a different algorithm
+        // must not cause preflight to reject a valid target ds:Signature.
+        let valid_with_extension_decoy = r##"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_1">
+  <samlp:Extensions>
+    <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"/>
+  </samlp:Extensions>
+  <ds:Signature>
+    <ds:SignedInfo>
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+      <ds:Reference URI="#_1">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestValue/>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue/>
+  </ds:Signature>
+</samlp:Response>"##;
+        assert!(rsa_signer
+            .sign_enveloped(valid_with_extension_decoy)
+            .is_ok());
+
+        // Conversely, a decoy valid ds:SignatureMethod in an extension must not
+        // mask an incompatible algorithm on the target ds:Signature.
+        let invalid_target_behind_decoy = r##"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_1">
+  <samlp:Extensions>
+    <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+  </samlp:Extensions>
+  <ds:Signature>
+    <ds:SignedInfo>
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"/>
+      <ds:Reference URI="#_1">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestValue/>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue/>
+  </ds:Signature>
+</samlp:Response>"##;
+        assert!(matches!(
+            rsa_signer.sign_enveloped(invalid_target_behind_decoy),
+            Err(CryptoError::UnsupportedAlgorithm(_))
+        ));
+
+        // And a decoy ds:SignatureMethod must not mask unsupported PQ parameters
+        // on the target ds:Signature.
+        let pq_signer = SamlSigner::with_hsm_signer(
+            KeysManager::new(),
+            Arc::new(StubSigner(SignatureAlgorithm::MlDsa(
+                kryptering::MlDsaVariant::MlDsa65,
+            ))),
+        );
+        let ml_dsa_uri = SignatureMethod::MlDsa65.uri();
+        let xmlsec_pq_ns = bergshamra_core::ns::XMLSEC_PQ;
+        let pq_with_context_behind_decoy = format!(
+            r##"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:xmlsec="{xmlsec_pq_ns}" ID="_1">
+  <samlp:Extensions>
+    <ds:SignatureMethod Algorithm="{ml_dsa_uri}"/>
+  </samlp:Extensions>
+  <ds:Signature>
+    <ds:SignedInfo>
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+      <ds:SignatureMethod Algorithm="{ml_dsa_uri}">
+        <xmlsec:MLDSAContextString>Y29udGV4dA==</xmlsec:MLDSAContextString>
+      </ds:SignatureMethod>
+      <ds:Reference URI="#_1">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestValue/>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue/>
+  </ds:Signature>
+</samlp:Response>"##
+        );
+        let err = pq_signer
+            .sign_enveloped(&pq_with_context_behind_decoy)
+            .unwrap_err();
+        assert!(
+            matches!(err, CryptoError::VerificationFailed(ref msg) if msg.contains("Unsupported PQ signature parameters")),
+            "unexpected error: {err:?}"
         );
     }
 }

@@ -7,7 +7,7 @@
 // - IdP-propagated: IdP sends LogoutRequest to all session participants
 // - Sync (SOAP) and async (HTTP Redirect/POST/Artifact) bindings
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::core::assertion::issuer::Issuer;
 use crate::core::assertion::name_id::{NameId, NameIdOrEncryptedId};
@@ -49,7 +49,7 @@ pub struct SpLogoutRequestOptions {
     pub destination: Option<String>,
 
     /// Request validity (NotOnOrAfter). Default: 5 minutes.
-    pub not_on_or_after: Option<DateTime<Utc>>,
+    pub not_on_or_after: Option<Timestamp>,
 }
 
 /// Create an SP-initiated LogoutRequest.
@@ -65,10 +65,10 @@ pub fn create_sp_logout_request(
         return Err(ProfileError::MissingIssuer);
     }
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let not_on_or_after = options
         .not_on_or_after
-        .unwrap_or(now + TimeDelta::minutes(5));
+        .unwrap_or(now + SignedDuration::from_mins(5));
 
     Ok(LogoutRequest {
         id: SamlId::generate().as_str().to_string(),
@@ -115,7 +115,7 @@ pub fn create_idp_propagation_request(
     idp_entity_id: &str,
     participant: &SessionParticipant,
 ) -> LogoutRequest {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let name_id = NameId {
         value: participant.name_id_value.clone(),
         format: participant.name_id_format.clone(),
@@ -132,7 +132,7 @@ pub fn create_idp_propagation_request(
         consent: None,
         issuer: Some(Issuer::entity(idp_entity_id)),
         has_signature: false,
-        not_on_or_after: Some(now + TimeDelta::minutes(5)),
+        not_on_or_after: Some(now + SignedDuration::from_mins(5)),
         reason: Some(reason::USER.to_string()),
         name_id: NameIdOrEncryptedId::NameId(name_id),
         session_indexes: participant.session_indexes.clone(),
@@ -149,7 +149,7 @@ pub fn create_logout_response(
     LogoutResponse {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: destination.map(|s| s.to_string()),
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),
@@ -488,7 +488,7 @@ pub fn validate_logout_request(
     request: &LogoutRequest,
     expected_issuer: &str,
     signature_verified: bool,
-    now: DateTime<Utc>,
+    now: Timestamp,
     clock_skew_seconds: u64,
 ) -> Result<(), ProfileError> {
     if !signature_verified {
@@ -521,8 +521,8 @@ pub fn validate_logout_request(
     // Check NotOnOrAfter if present
     if let Some(not_on_or_after) = request.not_on_or_after {
         let earliest_accepted = now
-            .checked_sub_signed(safe_duration(clock_skew_seconds))
-            .unwrap_or(DateTime::<Utc>::MIN_UTC);
+            .checked_sub(safe_duration(clock_skew_seconds))
+            .unwrap_or(Timestamp::MIN);
         if earliest_accepted >= not_on_or_after {
             return Err(ProfileError::Other(format!(
                 "LogoutRequest expired: NotOnOrAfter={not_on_or_after}, now={now}"
@@ -542,7 +542,7 @@ pub fn validate_logout_request_with_replay(
     request: &LogoutRequest,
     expected_issuer: &str,
     signature_verified: bool,
-    now: DateTime<Utc>,
+    now: Timestamp,
     clock_skew_seconds: u64,
     max_request_age_seconds: u64,
     replay_cache: &dyn ReplayCache,
@@ -557,9 +557,7 @@ pub fn validate_logout_request_with_replay(
 
     let skew = safe_duration(clock_skew_seconds);
     let max_age = safe_duration(max_request_age_seconds);
-    let latest_future = now
-        .checked_add_signed(skew)
-        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    let latest_future = now.checked_add(skew).unwrap_or(Timestamp::MAX);
     if request.issue_instant > latest_future {
         return Err(ProfileError::Other(
             "LogoutRequest IssueInstant is in the future beyond accepted clock skew".to_string(),
@@ -567,9 +565,9 @@ pub fn validate_logout_request_with_replay(
     }
 
     let oldest_accepted = now
-        .checked_sub_signed(max_age)
-        .and_then(|value| value.checked_sub_signed(skew))
-        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+        .checked_sub(max_age)
+        .and_then(|value| value.checked_sub(skew))
+        .unwrap_or(Timestamp::MIN);
     if request.issue_instant <= oldest_accepted {
         return Err(ProfileError::Other(format!(
             "LogoutRequest is older than the maximum accepted age of {max_request_age_seconds}s"
@@ -578,12 +576,12 @@ pub fn validate_logout_request_with_replay(
 
     let age_expiry = request
         .issue_instant
-        .checked_add_signed(max_age)
-        .and_then(|value| value.checked_add_signed(skew))
-        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        .checked_add(max_age)
+        .and_then(|value| value.checked_add(skew))
+        .unwrap_or(Timestamp::MAX);
     let expiry = request
         .not_on_or_after
-        .and_then(|value| value.checked_add_signed(skew))
+        .and_then(|value| value.checked_add(skew).ok())
         .map_or(age_expiry, |declared| declared.min(age_expiry));
 
     // Scope IDs by the authenticated issuer. A shared cache must not let one
@@ -600,8 +598,8 @@ pub fn validate_logout_request_with_replay(
     Ok(())
 }
 
-fn safe_duration(seconds: u64) -> TimeDelta {
-    TimeDelta::try_seconds(i64::try_from(seconds).unwrap_or(i64::MAX)).unwrap_or(TimeDelta::MAX)
+fn safe_duration(seconds: u64) -> SignedDuration {
+    SignedDuration::from_secs(i64::try_from(seconds).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]
@@ -694,9 +692,14 @@ mod tests {
             not_on_or_after: None,
         };
         let req = create_sp_logout_request(&options).unwrap();
-        assert!(
-            validate_logout_request(&req, "https://sp.example.com", true, Utc::now(), 180,).is_ok()
-        );
+        assert!(validate_logout_request(
+            &req,
+            "https://sp.example.com",
+            true,
+            Timestamp::now(),
+            180,
+        )
+        .is_ok());
     }
 
     #[test]
@@ -707,23 +710,24 @@ mod tests {
             session_indexes: vec![],
             reason: None,
             destination: None,
-            not_on_or_after: Some(Utc::now() - TimeDelta::minutes(10)),
+            not_on_or_after: Some(Timestamp::now() - SignedDuration::from_mins(10)),
         };
         let req = create_sp_logout_request(&options).unwrap();
-        let result = validate_logout_request(&req, "https://sp.example.com", true, Utc::now(), 180);
+        let result =
+            validate_logout_request(&req, "https://sp.example.com", true, Timestamp::now(), 180);
         assert!(result.is_err());
     }
 
     #[test]
     fn logout_request_replay_is_rejected() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let req = create_sp_logout_request(&SpLogoutRequestOptions {
             sp_entity_id: "https://sp.example.com".to_string(),
             name_id: make_name_id(),
             session_indexes: vec!["_session".to_string()],
             reason: None,
             destination: None,
-            not_on_or_after: Some(now + TimeDelta::minutes(5)),
+            not_on_or_after: Some(now + SignedDuration::from_mins(5)),
         })
         .unwrap();
         let cache = crate::security::replay::InMemoryReplayCache::new();
@@ -754,7 +758,7 @@ mod tests {
 
     #[test]
     fn logout_request_age_and_future_issue_instant_are_bounded() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = crate::security::replay::InMemoryReplayCache::new();
         let mut req = create_sp_logout_request(&SpLogoutRequestOptions {
             sp_entity_id: "https://sp.example.com".to_string(),
@@ -762,10 +766,10 @@ mod tests {
             session_indexes: vec![],
             reason: None,
             destination: None,
-            not_on_or_after: Some(now + TimeDelta::hours(1)),
+            not_on_or_after: Some(now + SignedDuration::from_hours(1)),
         })
         .unwrap();
-        req.issue_instant = now - TimeDelta::minutes(10);
+        req.issue_instant = now - SignedDuration::from_mins(10);
         assert!(validate_logout_request_with_replay(
             &req,
             "https://sp.example.com",
@@ -777,7 +781,7 @@ mod tests {
         )
         .is_err());
 
-        req.issue_instant = now - TimeDelta::seconds(330);
+        req.issue_instant = now - SignedDuration::from_secs(330);
         assert!(validate_logout_request_with_replay(
             &req,
             "https://sp.example.com",
@@ -789,7 +793,7 @@ mod tests {
         )
         .is_err());
 
-        req.issue_instant = now + TimeDelta::minutes(2);
+        req.issue_instant = now + SignedDuration::from_mins(2);
         assert!(validate_logout_request_with_replay(
             &req,
             "https://sp.example.com",
@@ -804,7 +808,7 @@ mod tests {
 
     #[test]
     fn logout_replay_ids_are_scoped_by_authenticated_issuer() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cache = crate::security::replay::InMemoryReplayCache::new();
         let mut first = create_sp_logout_request(&SpLogoutRequestOptions {
             sp_entity_id: "https://first-sp.example.com".to_string(),
@@ -812,7 +816,7 @@ mod tests {
             session_indexes: vec![],
             reason: None,
             destination: None,
-            not_on_or_after: Some(now + TimeDelta::minutes(5)),
+            not_on_or_after: Some(now + SignedDuration::from_mins(5)),
         })
         .unwrap();
         first.id = "_same-id".to_string();

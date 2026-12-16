@@ -11,7 +11,7 @@
 // The response signature itself is applied by the crypto layer
 // (`crypto::SamlSigner`) after construction.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::attribute::AttributeStatement;
 use crate::core::assertion::name_id::NameId;
@@ -95,7 +95,7 @@ pub fn error_response(
     in_response_to: Option<&str>,
     acs_url: &str,
     status: Status,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Response {
     idp_profile::create_error_response(&cfg.entity_id, in_response_to, acs_url, status, now)
 }
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn test_create_response_fills_loa_and_attr_statement() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let resp = create_response(&idp_cfg(), &options(), &name_id(), ResponseTimes::at(now));
         let assertion = &resp.assertions[0];
         // Exactly one AttributeStatement even though none were supplied.
@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn test_error_response_has_no_assertions() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let resp = error_response(
             &idp_cfg(),
             Some("_req1"),

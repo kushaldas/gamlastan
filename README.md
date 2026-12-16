@@ -12,15 +12,16 @@ maintainers of the `pysaml2` project for maintaining the stack for the community
 
 The workspace requires Rust 1.89 or later.
 
-Version 0.11.0 uses uppsala 0.12.1, bergshamra 0.12 and kryptering
-0.7.1. Consumers that exchange XML documents, keys or signers with gamlastan
-must use matching versions, or use the re-exports in `gamlastan::xml` and
-`gamlastan::crypto`. The crypto stack uses the RustCrypto provider with legacy,
-post-quantum and PKCS#11 support; the SAML algorithm policy still controls
-which algorithms are accepted.
+Version 0.12.0 uses uppsala 0.12.3, bergshamra 0.12.3, kryptering 0.8.3, and
+jiff 1.x. Consumers that exchange XML documents, keys, signers, or timestamps
+with gamlastan must use matching versions, or use the re-exports in
+`gamlastan::xml` and `gamlastan::crypto`. The crypto stack uses the RustCrypto
+provider with legacy, post-quantum and PKCS#11 support; the SAML algorithm
+policy still controls which algorithms are accepted.
 
-The Actix integration retains HTTP/2 support. Its current h2 dependency has
-RUSTSEC-2026-0258; see the temporary exception in `.cargo/audit.toml`.
+The Actix integration retains HTTP/2 and default cookie support. Its current
+`h2` and `cookie` dependencies have `RUSTSEC-2026-0258` and `RUSTSEC-2026-0594`;
+see the temporary exceptions in `.cargo/audit.toml`.
 
 ## Workspace Structure
 
@@ -113,3 +114,5 @@ for each decision captured in the [Architecture Decision Records](docs/adr/).
 ## License
 
 BSD-2-Clause
+
+Post-quantum signing and migration are documented in [docs/post-quantum.md](docs/post-quantum.md).

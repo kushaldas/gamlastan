@@ -31,7 +31,7 @@ bergshamra-keys = { workspace = true }
 kryptering = { workspace = true }
 
 # Date/time
-chrono = { workspace = true }
+jiff = { workspace = true }
 
 # Byte buffers
 bytes = { workspace = true }

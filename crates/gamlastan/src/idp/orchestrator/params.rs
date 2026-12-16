@@ -6,7 +6,7 @@
 //! assembles and signs the response. These types are the contract between the
 //! two.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::attribute::Attribute;
 use crate::core::assertion::name_id::NameId;
@@ -104,7 +104,7 @@ pub struct AuthenticatedSubject {
     /// When the principal authenticated to the IdP. `None` means "now" (a
     /// fresh login); set the session's authentication time when reusing a
     /// session so `AuthnStatement/@AuthnInstant` reflects the real moment.
-    pub authn_instant: Option<DateTime<Utc>>,
+    pub authn_instant: Option<Timestamp>,
     /// The session index (used for SLO).
     pub session_index: Option<String>,
 }
@@ -121,7 +121,7 @@ pub struct EstablishedSession {
     /// The authentication method that established the session.
     pub authn_method: AuthnMethodRef,
     /// When the principal authenticated to establish the session.
-    pub authn_instant: DateTime<Utc>,
+    pub authn_instant: Timestamp,
     /// The session index.
     pub session_index: String,
 }
@@ -318,7 +318,7 @@ pub struct IssuedResponse {
     /// The session index (for SLO).
     pub session_index: Option<String>,
     /// The assertion's `NotOnOrAfter`.
-    pub not_on_or_after: DateTime<Utc>,
+    pub not_on_or_after: Timestamp,
     /// The names of the released attributes (names only, never values).
     pub released_attribute_names: Vec<String>,
 }

@@ -79,7 +79,7 @@ let from_url = MdqClient::new("")
   request until one populates the cache. The cache lock is never held across an
   `.await`.
 - The clock is injectable (`with_clock`) so cache expiry and retry backoff are
-  deterministically testable; it defaults to `chrono::Utc::now`.
+  deterministically testable; it defaults to `jiff::Timestamp::now`.
 
 ## Testing
 

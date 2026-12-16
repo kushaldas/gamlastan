@@ -1,6 +1,6 @@
 // SAML 2.0 Request types
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::conditions::{Conditions, ConditionsRef};
 use crate::core::assertion::issuer::{Issuer, IssuerRef};
@@ -16,7 +16,7 @@ pub struct RequestBaseRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -50,7 +50,7 @@ pub struct RequestBase {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<String>,
     /// Consent URI.
@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn test_authn_request_ref_to_owned() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let req = AuthnRequestRef {
             base: RequestBaseRef {
                 id: "_req_123",

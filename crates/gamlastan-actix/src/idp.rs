@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use actix_web::{web, HttpRequest, HttpResponse};
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use gamlastan::bindings::relay_state::RelayState;
 use gamlastan::core::assertion::name_id::{NameId, NameIdOrEncryptedId};
@@ -53,6 +53,24 @@ pub struct IdpSigningContext {
 }
 
 impl IdpSigningContext {
+    /// Check that the certificate belongs to the active signer before registration.
+    pub fn try_new(
+        signer: SamlSigner,
+        cert_b64: impl Into<String>,
+    ) -> Result<Self, gamlastan::crypto::CryptoError> {
+        use base64::Engine;
+        let cert_b64 = cert_b64.into();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(cert_b64.split_whitespace().collect::<String>())
+            .map_err(|e| {
+                gamlastan::crypto::CryptoError::VerificationFailed(format!(
+                    "Invalid certificate base64: {e}"
+                ))
+            })?;
+        signer.validate_certificate(&der)?;
+        Ok(Self { signer, cert_b64 })
+    }
+
     /// Build a signing context from an already-constructed [`SamlSigner`].
     ///
     /// `cert_b64` is the base64 DER of the signing certificate — the same value
@@ -151,7 +169,7 @@ pub struct AuthnCallbackResult {
     /// existing session, so `AuthnStatement/@AuthnInstant` reflects the real
     /// authentication moment rather than response-generation time. `None`
     /// means "authenticated now" (a fresh login). See ADR 0025.
-    pub authn_instant: Option<DateTime<Utc>>,
+    pub authn_instant: Option<Timestamp>,
 }
 
 /// The higher-level authentication contract for the IdP SSO handler.
@@ -596,10 +614,11 @@ async fn idp_sso(
 
     let authn_result = callback(&processed, &req)?;
 
-    let now = Utc::now();
-    let session_not_on_or_after = now
-        + chrono::TimeDelta::try_seconds(config.session_lifetime_seconds as i64)
-            .unwrap_or(chrono::TimeDelta::try_hours(8).unwrap());
+    let now = Timestamp::now();
+    let session_lifetime = i64::try_from(config.session_lifetime_seconds)
+        .map(SignedDuration::from_secs)
+        .unwrap_or_else(|_| SignedDuration::from_hours(8));
+    let session_not_on_or_after = now.checked_add(session_lifetime).unwrap_or(Timestamp::MAX);
 
     // Create the SAML Response
     let response_options = ResponseOptions {
@@ -777,7 +796,7 @@ async fn idp_slo(
             // reserving replay state, regardless of whether session storage is
             // configured.
             let request_name_id = ready_idp_logout_name_id(&logout_req)?;
-            let now = Utc::now();
+            let now = Timestamp::now();
             // `expected_issuer` is the request's own issuer: on the IdP side the
             // real issuer trust decision is the metadata resolution and signature
             // check that produced `slo_authorized`, so the equality check inside
@@ -1506,6 +1525,14 @@ mod tests {
         SamlSigner::new(keys)
     }
 
+    #[test]
+    fn checked_signing_context_binds_the_advertised_certificate() {
+        assert!(IdpSigningContext::try_new(test_signer(), cert_b64(SIGN_CERT_PEM)).is_ok());
+        let other_cert = include_str!("../tests/fixtures/other-cert.pem");
+        assert!(IdpSigningContext::try_new(test_signer(), cert_b64(other_cert)).is_err());
+        assert!(IdpSigningContext::try_new(test_signer(), "not-base64!").is_err());
+    }
+
     fn valid_redirect_signature() -> RedirectSignatureData {
         let sig_alg = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
         let signature_input = format!("SAMLRequest=encoded&SigAlg={sig_alg}");
@@ -1529,7 +1556,7 @@ mod tests {
         LogoutRequest {
             id: "_lr_1".to_string(),
             version: SamlVersion::V2_0,
-            issue_instant: Utc::now(),
+            issue_instant: Timestamp::now(),
             destination: None,
             consent: None,
             issuer: issuer.map(Issuer::entity),
@@ -1742,7 +1769,7 @@ mod tests {
         let resolve = ArtifactResolve {
             id: "_ar_1".to_string(),
             version: SamlVersion::V2_0,
-            issue_instant: Utc::now(),
+            issue_instant: Timestamp::now(),
             destination: None,
             consent: None,
             issuer: Some(Issuer::entity("https://sp.example.com")),
@@ -1758,7 +1785,7 @@ mod tests {
         ArtifactResolve {
             id: "_ar_1".to_string(),
             version: SamlVersion::V2_0,
-            issue_instant: Utc::now(),
+            issue_instant: Timestamp::now(),
             destination: None,
             consent: None,
             issuer: Some(Issuer::entity("https://sp.example.com")),
@@ -1810,7 +1837,7 @@ mod tests {
         let resolve = ArtifactResolve {
             id: "_ar_1".to_string(),
             version: SamlVersion::V2_0,
-            issue_instant: Utc::now(),
+            issue_instant: Timestamp::now(),
             destination: None,
             consent: None,
             issuer: Some(Issuer::entity("https://sp.example.com")),
@@ -2147,7 +2174,7 @@ mod tests {
             base: gamlastan::core::protocol::request::RequestBase {
                 id: "_req_1".to_string(),
                 version: SamlVersion::V2_0,
-                issue_instant: Utc::now(),
+                issue_instant: Timestamp::now(),
                 destination: None,
                 consent: None,
                 issuer: Some(Issuer::entity(sp_entity_id)),
@@ -2782,7 +2809,7 @@ mod tests {
             class_ref: c.to_string(),
             authn_authority: None,
         };
-        let instant = Utc::now() - chrono::TimeDelta::try_hours(3).unwrap();
+        let instant = Timestamp::now() - SignedDuration::from_hours(3);
         let session = EstablishedSession {
             subject_id: "alice".into(),
             authn_method: method("urn:session"),

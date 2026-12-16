@@ -5,7 +5,7 @@
 // AttributeQuery: query for attribute statements.
 // AuthzDecisionQuery: query for authorization decision statements.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::attribute::{Attribute, AttributeRef};
 use crate::core::assertion::authz::{Action, ActionRef, Evidence, EvidenceRef};
@@ -27,7 +27,7 @@ pub struct AssertionIdRequestRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -68,7 +68,7 @@ pub struct AssertionIdRequest {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<String>,
     /// Consent URI.
@@ -93,7 +93,7 @@ pub struct AuthnQueryRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -136,7 +136,7 @@ pub struct AuthnQuery {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<String>,
     /// Consent URI.
@@ -165,7 +165,7 @@ pub struct AttributeQueryRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -205,7 +205,7 @@ pub struct AttributeQuery {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<String>,
     /// Consent URI.
@@ -232,7 +232,7 @@ pub struct AuthzDecisionQueryRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -278,7 +278,7 @@ pub struct AuthzDecisionQuery {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<String>,
     /// Consent URI.
@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn test_assertion_id_request_ref_to_owned() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let req = AssertionIdRequestRef {
             id: "_aidr_1",
             version: SamlVersion::V2_0,
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn test_authn_query_ref_to_owned() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let query = AuthnQueryRef {
             id: "_aq_1",
             version: SamlVersion::V2_0,
@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn test_attribute_query_ref_to_owned() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let query = AttributeQueryRef {
             id: "_attrq_1",
             version: SamlVersion::V2_0,
@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn test_attribute_query_all_attributes() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let query = AttributeQueryRef {
             id: "_attrq_2",
             version: SamlVersion::V2_0,
@@ -435,7 +435,7 @@ mod tests {
 
     #[test]
     fn test_authz_decision_query_ref_to_owned() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let query = AuthzDecisionQueryRef {
             id: "_adq_1",
             version: SamlVersion::V2_0,
@@ -476,7 +476,7 @@ mod tests {
 
     #[test]
     fn test_authz_decision_query_with_evidence() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let query = AuthzDecisionQueryRef {
             id: "_adq_2",
             version: SamlVersion::V2_0,

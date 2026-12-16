@@ -3,7 +3,7 @@
 // Per Errata:
 // - E10: LogoutRequest Reason is a URI
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::issuer::{Issuer, IssuerRef};
 use crate::core::assertion::name_id::{NameIdOrEncryptedId, NameIdOrEncryptedIdRef};
@@ -19,7 +19,7 @@ pub struct LogoutRequestRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -29,7 +29,7 @@ pub struct LogoutRequestRef<'a> {
     /// Whether a digital signature is present.
     pub has_signature: bool,
     /// Time at which the logout must complete.
-    pub not_on_or_after: Option<DateTime<Utc>>,
+    pub not_on_or_after: Option<Timestamp>,
     /// Reason for the logout. Per E10: must be a URI.
     pub reason: Option<&'a str>,
     /// The name identifier of the principal being logged out.
@@ -65,7 +65,7 @@ pub struct LogoutRequest {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<String>,
     /// Consent URI.
@@ -75,7 +75,7 @@ pub struct LogoutRequest {
     /// Whether a digital signature is present.
     pub has_signature: bool,
     /// Time at which the logout must complete.
-    pub not_on_or_after: Option<DateTime<Utc>>,
+    pub not_on_or_after: Option<Timestamp>,
     /// Reason for the logout. Per E10: must be a URI.
     pub reason: Option<String>,
     /// The name identifier of the principal being logged out.
@@ -92,7 +92,7 @@ pub struct LogoutResponseRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the response was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// Destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -129,7 +129,7 @@ impl<'a> LogoutResponseRef<'a> {
 pub struct LogoutResponse {
     pub id: String,
     pub version: SamlVersion,
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     pub destination: Option<String>,
     pub consent: Option<String>,
     pub issuer: Option<Issuer>,
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn test_logout_request_ref_to_owned() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let req = LogoutRequestRef {
             id: "_logout_req_1",
             version: SamlVersion::V2_0,

@@ -3,7 +3,7 @@
 // Per Errata:
 // - E26: Multiple assertions allowed, all from same IdP
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::issuer::{Issuer, IssuerRef};
 use crate::core::assertion::types::{
@@ -21,7 +21,7 @@ pub struct ResponseBaseRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the response was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -61,7 +61,7 @@ pub struct ResponseBase {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the response was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<String>,
     /// Consent URI.
@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn test_response_ref_to_owned() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let resp = ResponseRef {
             base: ResponseBaseRef {
                 id: "_resp_123",

@@ -6,7 +6,7 @@
 // parse and compare.
 
 use base64::Engine;
-use chrono::Utc;
+use jiff::Timestamp;
 
 use gamlastan::attribute_map::eptid_attribute;
 use gamlastan::core::assertion::attribute::{Attribute, AttributeStatement, AttributeValue};
@@ -59,7 +59,7 @@ fn sample_assertion() -> Assertion {
     Assertion {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         issuer: Issuer::entity("https://idp.example.com"),
         has_signature: false,
         subject: Some(Subject {
@@ -191,7 +191,7 @@ fn test_encrypt_response_assertions_drains_cleartext_and_preserves_existing() {
         base: ResponseBase {
             id: SamlId::generate().as_str().to_string(),
             version: SamlVersion::V2_0,
-            issue_instant: Utc::now(),
+            issue_instant: Timestamp::now(),
             destination: None,
             consent: None,
             issuer: Some(Issuer::entity("https://idp.example.com")),

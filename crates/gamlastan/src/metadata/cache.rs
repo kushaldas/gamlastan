@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::types::entity_descriptor::EntityDescriptor;
 
@@ -25,20 +25,20 @@ pub struct CachedMetadata {
     /// The metadata itself.
     pub metadata: EntityDescriptor,
     /// When the metadata was fetched.
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
     /// The cache duration, if specified.
     pub cache_duration: Option<Duration>,
     /// The valid-until datetime, if specified.
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
 }
 
 impl CachedMetadata {
     /// Create a new cached metadata entry.
     pub fn new(
         metadata: EntityDescriptor,
-        fetched_at: DateTime<Utc>,
+        fetched_at: Timestamp,
         cache_duration: Option<Duration>,
-        valid_until: Option<DateTime<Utc>>,
+        valid_until: Option<Timestamp>,
     ) -> Self {
         CachedMetadata {
             metadata,
@@ -51,10 +51,12 @@ impl CachedMetadata {
     /// Check if the cached metadata is stale (past cacheDuration) per E94.
     ///
     /// Stale metadata MAY still be used if it is valid (validUntil not reached).
-    pub fn is_cache_stale(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_cache_stale(&self, now: Timestamp) -> bool {
         if let Some(duration) = self.cache_duration {
-            let stale_at = self.fetched_at + duration;
-            now >= stale_at
+            match self.fetched_at.checked_add(duration) {
+                Ok(stale_at) => now >= stale_at,
+                Err(_) => false,
+            }
         } else {
             // No cacheDuration => never stale based on duration alone
             false
@@ -64,7 +66,7 @@ impl CachedMetadata {
     /// Check if the metadata is valid (not past validUntil) per E94.
     ///
     /// Invalid metadata MUST NOT be used.
-    pub fn is_valid(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_valid(&self, now: Timestamp) -> bool {
         if let Some(valid_until) = self.valid_until {
             now < valid_until
         } else {
@@ -76,7 +78,7 @@ impl CachedMetadata {
     /// Check if the metadata should be refreshed.
     ///
     /// Returns true if either stale or invalid.
-    pub fn should_refresh(&self, now: DateTime<Utc>) -> bool {
+    pub fn should_refresh(&self, now: Timestamp) -> bool {
         self.is_cache_stale(now) || !self.is_valid(now)
     }
 }
@@ -93,7 +95,7 @@ pub trait MetadataStore {
     fn remove(&mut self, entity_id: &str) -> Option<CachedMetadata>;
 
     /// Remove all expired metadata.
-    fn purge_expired(&mut self, now: DateTime<Utc>);
+    fn purge_expired(&mut self, now: Timestamp);
 }
 
 /// In-memory metadata cache.
@@ -130,7 +132,7 @@ impl MetadataCache {
         entity_id: String,
         metadata: CachedMetadata,
         capacity: usize,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) {
         self.purge_expired(now);
         if capacity == 0 {
@@ -163,7 +165,7 @@ impl MetadataStore for MetadataCache {
         self.entries.remove(entity_id)
     }
 
-    fn purge_expired(&mut self, now: DateTime<Utc>) {
+    fn purge_expired(&mut self, now: Timestamp) {
         self.entries.retain(|_, cached| cached.is_valid(now));
     }
 }
@@ -172,7 +174,12 @@ impl MetadataStore for MetadataCache {
 mod tests {
     use super::*;
     use crate::metadata::types::entity_descriptor::{EntityDescriptor, EntityRoles};
-    use chrono::TimeZone;
+
+    fn utc_ts(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::date(year, month, day).at(hour, minute, second, 0))
+            .unwrap()
+    }
 
     fn dummy_entity(entity_id: &str) -> EntityDescriptor {
         EntityDescriptor {
@@ -198,8 +205,8 @@ mod tests {
     #[test]
     fn test_cache_stale_not_invalid() {
         // E94: stale but still valid metadata
-        let fetched_at = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
-        let valid_until = Utc.with_ymd_and_hms(2025, 12, 31, 0, 0, 0).unwrap();
+        let fetched_at = utc_ts(2025, 1, 1, 0, 0, 0);
+        let valid_until = utc_ts(2025, 12, 31, 0, 0, 0);
         let cache_duration = Duration::from_secs(3600); // 1 hour
 
         let cached = CachedMetadata::new(
@@ -210,7 +217,7 @@ mod tests {
         );
 
         // 2 hours after fetch: stale but valid
-        let now = Utc.with_ymd_and_hms(2025, 1, 1, 2, 0, 0).unwrap();
+        let now = utc_ts(2025, 1, 1, 2, 0, 0);
         assert!(cached.is_cache_stale(now));
         assert!(cached.is_valid(now));
         assert!(cached.should_refresh(now));
@@ -219,8 +226,8 @@ mod tests {
     /// Verifies deterministic eviction of the oldest fetched cache entry.
     #[test]
     fn bounded_cache_evicts_oldest_entry() {
-        let first = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
-        let second = Utc.with_ymd_and_hms(2025, 1, 1, 0, 1, 0).unwrap();
+        let first = utc_ts(2025, 1, 1, 0, 0, 0);
+        let second = utc_ts(2025, 1, 1, 0, 1, 0);
         let mut cache = MetadataCache::new();
         cache.put_bounded(
             "first".into(),
@@ -241,8 +248,8 @@ mod tests {
 
     #[test]
     fn test_cache_not_stale_not_invalid() {
-        let fetched_at = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
-        let valid_until = Utc.with_ymd_and_hms(2025, 12, 31, 0, 0, 0).unwrap();
+        let fetched_at = utc_ts(2025, 1, 1, 0, 0, 0);
+        let valid_until = utc_ts(2025, 12, 31, 0, 0, 0);
         let cache_duration = Duration::from_secs(3600);
 
         let cached = CachedMetadata::new(
@@ -253,7 +260,7 @@ mod tests {
         );
 
         // 30 minutes after fetch: not stale, valid
-        let now = Utc.with_ymd_and_hms(2025, 1, 1, 0, 30, 0).unwrap();
+        let now = utc_ts(2025, 1, 1, 0, 30, 0);
         assert!(!cached.is_cache_stale(now));
         assert!(cached.is_valid(now));
         assert!(!cached.should_refresh(now));
@@ -261,8 +268,8 @@ mod tests {
 
     #[test]
     fn test_cache_invalid() {
-        let fetched_at = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
-        let valid_until = Utc.with_ymd_and_hms(2025, 6, 1, 0, 0, 0).unwrap();
+        let fetched_at = utc_ts(2025, 1, 1, 0, 0, 0);
+        let valid_until = utc_ts(2025, 6, 1, 0, 0, 0);
 
         let cached = CachedMetadata::new(
             dummy_entity("https://example.com"),
@@ -272,19 +279,19 @@ mod tests {
         );
 
         // After validUntil: invalid, MUST NOT be used
-        let now = Utc.with_ymd_and_hms(2025, 7, 1, 0, 0, 0).unwrap();
+        let now = utc_ts(2025, 7, 1, 0, 0, 0);
         assert!(!cached.is_cache_stale(now)); // no cache duration => not stale
         assert!(!cached.is_valid(now)); // past validUntil => invalid
     }
 
     #[test]
     fn test_cache_no_expiry() {
-        let fetched_at = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        let fetched_at = utc_ts(2025, 1, 1, 0, 0, 0);
 
         let cached =
             CachedMetadata::new(dummy_entity("https://example.com"), fetched_at, None, None);
 
-        let now = Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap();
+        let now = utc_ts(2030, 1, 1, 0, 0, 0);
         assert!(!cached.is_cache_stale(now));
         assert!(cached.is_valid(now));
     }
@@ -294,7 +301,7 @@ mod tests {
         let mut cache = MetadataCache::new();
         assert!(cache.is_empty());
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         cache.put(
             "https://example.com".to_string(),
             CachedMetadata::new(dummy_entity("https://example.com"), now, None, None),
@@ -307,17 +314,17 @@ mod tests {
     #[test]
     fn test_metadata_cache_purge() {
         let mut cache = MetadataCache::new();
-        let now = Utc.with_ymd_and_hms(2025, 6, 1, 0, 0, 0).unwrap();
+        let now = utc_ts(2025, 6, 1, 0, 0, 0);
 
         // Entity 1: valid
-        let valid = Utc.with_ymd_and_hms(2025, 12, 31, 0, 0, 0).unwrap();
+        let valid = utc_ts(2025, 12, 31, 0, 0, 0);
         cache.put(
             "valid".to_string(),
             CachedMetadata::new(dummy_entity("valid"), now, None, Some(valid)),
         );
 
         // Entity 2: expired
-        let expired = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        let expired = utc_ts(2025, 1, 1, 0, 0, 0);
         cache.put(
             "expired".to_string(),
             CachedMetadata::new(dummy_entity("expired"), now, None, Some(expired)),

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "README.md"]
 description = "SAML Metadata Query Protocol (MDQ) client for gamlastan"
 keywords = ["saml", "mdq", "metadata", "sso", "identity"]
 categories = ["authentication", "web-programming"]
@@ -13,7 +14,7 @@ categories = ["authentication", "web-programming"]
 [dependencies]
 gamlastan = { workspace = true }
 reqwest = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 thiserror = { workspace = true }
 bytes = { workspace = true }
 base64 = { workspace = true }

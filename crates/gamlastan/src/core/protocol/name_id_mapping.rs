@@ -3,7 +3,7 @@
 // NameIDMappingRequest: request to map a NameID from one format/namespace to another.
 // NameIDMappingResponse: response containing the mapped NameID.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::issuer::{Issuer, IssuerRef};
 use crate::core::assertion::name_id::{
@@ -21,7 +21,7 @@ pub struct NameIdMappingRequestRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -61,7 +61,7 @@ pub struct NameIdMappingRequest {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<String>,
     /// Consent URI.
@@ -84,7 +84,7 @@ pub struct NameIdMappingResponseRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the response was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// Destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -125,7 +125,7 @@ impl<'a> NameIdMappingResponseRef<'a> {
 pub struct NameIdMappingResponse {
     pub id: String,
     pub version: SamlVersion,
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     pub destination: Option<String>,
     pub consent: Option<String>,
     pub issuer: Option<Issuer>,
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn test_name_id_mapping_request_ref_to_owned() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let req = NameIdMappingRequestRef {
             id: "_nim_req_1",
             version: SamlVersion::V2_0,
@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn test_name_id_mapping_response_with_result() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let resp = NameIdMappingResponseRef {
             id: "_nim_resp_1",
             version: SamlVersion::V2_0,
@@ -222,7 +222,7 @@ mod tests {
 
     #[test]
     fn test_name_id_mapping_response_failure() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let resp = NameIdMappingResponseRef {
             id: "_nim_resp_2",
             version: SamlVersion::V2_0,

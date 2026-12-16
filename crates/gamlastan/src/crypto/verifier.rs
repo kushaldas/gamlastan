@@ -62,6 +62,57 @@ fn algorithm_attribute<'a>(
         })
 }
 
+/// Enforce the SAML pure-signature profile before invoking the PQ backend.
+/// Only the xmlsec context element for the selected family is supported, and
+/// its base64 value must encode the empty string. No context is emitted.
+pub(crate) fn validate_pq_parameters(
+    doc: &Document<'_>,
+    method: NodeId,
+    uri: &str,
+) -> Result<(), CryptoError> {
+    if !bergshamra_crypto::sign::is_pq_algorithm(uri) {
+        return Ok(());
+    }
+    if doc.element(method).is_some_and(|element| {
+        element.attributes.len() != 1
+            || element.attributes.iter().any(|attribute| {
+                attribute.name.local_name != "Algorithm" || attribute.name.namespace_uri.is_some()
+            })
+    }) {
+        return Err(CryptoError::VerificationFailed(
+            "Unsupported PQ SignatureMethod attributes".into(),
+        ));
+    }
+    let expected = if uri.contains("#ml-dsa-") {
+        "MLDSAContextString"
+    } else {
+        "SLHDSAContextString"
+    };
+    let mut seen = false;
+    for child in doc.children_iter(method) {
+        if let Some(element) = doc.element(child) {
+            if seen
+                || element.name.local_name != expected
+                || element.name.namespace_uri.as_deref() != Some(bergshamra_core::ns::XMLSEC_PQ)
+                || !element.attributes.is_empty()
+                || doc.children_iter(child).any(|n| doc.element(n).is_some())
+                || !doc.text_content_deep(child).trim().is_empty()
+            {
+                return Err(CryptoError::VerificationFailed("Unsupported PQ signature parameters: only one correctly encoded empty context is permitted".into()));
+            }
+            seen = true;
+        } else if doc
+            .text_content(child)
+            .is_some_and(|text| !text.trim().is_empty())
+        {
+            return Err(CryptoError::VerificationFailed(
+                "Malformed PQ signature parameters".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_signature_algorithms(
     doc: &Document<'_>,
     signature: NodeId,
@@ -71,6 +122,7 @@ fn validate_signature_algorithms(
     let signed_info = exactly_one_direct_dsig_child(doc, signature, "SignedInfo")?;
     let signature_method = exactly_one_direct_dsig_child(doc, signed_info, "SignatureMethod")?;
     let signature_algorithm = algorithm_attribute(doc, signature_method, "SignatureMethod")?;
+    validate_pq_parameters(doc, signature_method, signature_algorithm)?;
 
     if reject_hmac_signatures && crate::security::signature::is_hmac_algorithm(signature_algorithm)
     {
@@ -106,10 +158,6 @@ fn validate_enveloped_algorithm_policy(
     reject_hmac_signatures: bool,
     selection: SignatureSelection,
 ) -> Result<(), CryptoError> {
-    if policy.is_permissive() && !reject_hmac_signatures {
-        return Ok(());
-    }
-
     let Some(root) = doc.document_element() else {
         return Ok(());
     };
@@ -658,20 +706,35 @@ impl SamlVerifier {
         }
         let sig_alg = bergshamra_crypto::sign::from_uri(algorithm_uri)
             .map_err(CryptoError::BergshamraError)?;
-        let key = self
+        let mut compatible = false;
+        for key in self
             .keys_manager
-            .find_by_usage(KeyUsage::Verify)
-            .ok_or_else(|| CryptoError::KeyNotFound("No verification key found".to_string()))?;
-        let signing_key = key
-            .to_signing_key()
-            .map_err(CryptoError::BergshamraError)?
-            .ok_or_else(|| {
-                CryptoError::KeyNotFound("Key cannot be used for verification".to_string())
-            })?;
-        let valid = sig_alg
-            .verify(&signing_key, query_string, signature)
-            .map_err(CryptoError::BergshamraError)?;
-        Ok(valid)
+            .keys()
+            .filter(|key| matches!(key.usage, KeyUsage::Verify | KeyUsage::Any))
+        {
+            if !bergshamra_crypto::sign::key_algorithm_matches_signature_uri(
+                algorithm_uri,
+                key.data.algorithm(),
+            ) {
+                continue;
+            }
+            compatible = true;
+            // An unusable or invalid rollover candidate must not hide a later trusted key.
+            if let Ok(Some(signing_key)) = key.to_signing_key() {
+                if matches!(
+                    sig_alg.verify(&signing_key, query_string, signature),
+                    Ok(true)
+                ) {
+                    return Ok(true);
+                }
+            }
+        }
+        if !compatible {
+            return Err(CryptoError::KeyNotFound(
+                "No compatible trusted verification key found".into(),
+            ));
+        }
+        Ok(false)
     }
 
     /// Get a reference to the underlying keys manager.
@@ -701,6 +764,53 @@ mod transform_policy_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_context_profile_rejects_nonempty_malformed_duplicate_and_unknown_parameters() {
+        let uri = crate::crypto::SignatureMethod::MlDsa44.uri();
+        let empty = r#"<pq:MLDSAContextString xmlns:pq="http://www.aleksey.com/xmlsec/2025/12/xmldsig-more#"/>"#;
+        for (parameters, accepted) in [
+            (String::new(), true),
+            (empty.to_string(), true),
+            (empty.replace("/>", ">AA==</pq:MLDSAContextString>"), false),
+            (empty.replace("/>", ">!</pq:MLDSAContextString>"), false),
+            (format!("{empty}{empty}"), false),
+            (
+                empty.replace("MLDSAContextString", "SLHDSAContextString"),
+                false,
+            ),
+            (
+                empty.replace(
+                    "http://www.aleksey.com/xmlsec/2025/12/xmldsig-more#",
+                    "urn:unknown",
+                ),
+                false,
+            ),
+            (
+                empty.replace("/>", "><nested/></pq:MLDSAContextString>"),
+                false,
+            ),
+            (empty.replace("/>", " Unsupported=\"true\"/>"), false),
+            ("unexpected-text".into(), false),
+        ] {
+            let xml =
+                format!(r#"<SignatureMethod Algorithm="{uri}">{parameters}</SignatureMethod>"#);
+            let doc = uppsala::parse(&xml).unwrap();
+            assert_eq!(
+                validate_pq_parameters(&doc, doc.document_element().unwrap(), uri).is_ok(),
+                accepted,
+                "{parameters}"
+            );
+        }
+    }
+
+    #[test]
+    fn pq_method_rejects_context_attributes() {
+        let uri = crate::crypto::SignatureMethod::MlDsa44.uri();
+        let xml = format!(r#"<SignatureMethod Algorithm="{uri}" Context="AA=="/>"#);
+        let doc = uppsala::parse(&xml).unwrap();
+        assert!(validate_pq_parameters(&doc, doc.document_element().unwrap(), uri).is_err());
+    }
 
     // Keep the policy tests expressed in XML while the runtime helper borrows
     // the verifier's already-parsed document.

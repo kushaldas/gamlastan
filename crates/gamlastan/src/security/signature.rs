@@ -182,7 +182,8 @@ pub const KNOWN_SIGNATURE_ALGORITHMS: &[&str] = &[
 /// Returns `true` if the algorithm is in the known list.
 /// Note: this is informational only - bergshamra handles actual algorithm support.
 pub fn is_known_algorithm(algorithm_uri: &str) -> bool {
-    KNOWN_SIGNATURE_ALGORITHMS.contains(&algorithm_uri)
+    crate::crypto::SignatureMethod::from_uri(algorithm_uri).is_some()
+        || KNOWN_SIGNATURE_ALGORITHMS.contains(&algorithm_uri)
 }
 
 /// CBC-mode encryption algorithm URIs (E93).

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use bytes::Bytes;
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use gamlastan::crypto::keys::loader;
 use gamlastan::crypto::{AlgorithmPolicy, KeyUsage, KeysManager, SamlSigner};
@@ -79,19 +79,21 @@ impl MetadataFetcher for MockFetcher {
 // ── Controllable clock ────────────────────────────────────────────────────────
 
 #[derive(Clone)]
-struct TestClock(Arc<Mutex<DateTime<Utc>>>);
+struct TestClock(Arc<Mutex<Timestamp>>);
 
 impl TestClock {
     fn new() -> Self {
         TestClock(Arc::new(Mutex::new(
-            Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
+            jiff::tz::Offset::UTC
+                .to_timestamp(jiff::civil::date(2025, 1, 1).at(0, 0, 0, 0))
+                .unwrap(),
         )))
     }
     fn advance(&self, secs: i64) {
         let mut t = self.0.lock().unwrap();
-        *t += chrono::Duration::seconds(secs);
+        *t += SignedDuration::from_secs(secs);
     }
-    fn as_fn(&self) -> impl Fn() -> DateTime<Utc> + Send + Sync + 'static {
+    fn as_fn(&self) -> impl Fn() -> Timestamp + Send + Sync + 'static {
         let inner = self.0.clone();
         move || *inner.lock().unwrap()
     }

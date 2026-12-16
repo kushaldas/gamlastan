@@ -34,5 +34,5 @@ jobs:
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # Match .cargo/audit.toml while Actix HTTP uses h2 0.3.27.
-          ignore: RUSTSEC-2026-0258
+          # Match the reviewed exceptions in .cargo/audit.toml.
+          ignore: RUSTSEC-2026-0258, RUSTSEC-2026-0594

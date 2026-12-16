@@ -3,7 +3,7 @@
 // ManageNameIDRequest: used to change or terminate a NameID.
 // ManageNameIDResponse: response to ManageNameIDRequest.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::issuer::{Issuer, IssuerRef};
 use crate::core::assertion::name_id::{NameIdOrEncryptedId, NameIdOrEncryptedIdRef};
@@ -52,7 +52,7 @@ pub struct ManageNameIdRequestRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -92,7 +92,7 @@ pub struct ManageNameIdRequest {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the request was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// The intended destination URI.
     pub destination: Option<String>,
     /// Consent URI.
@@ -115,7 +115,7 @@ pub struct ManageNameIdResponseRef<'a> {
     /// SAML version.
     pub version: SamlVersion,
     /// Time the response was issued.
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     /// Destination URI.
     pub destination: Option<&'a str>,
     /// Consent URI.
@@ -152,7 +152,7 @@ impl<'a> ManageNameIdResponseRef<'a> {
 pub struct ManageNameIdResponse {
     pub id: String,
     pub version: SamlVersion,
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     pub destination: Option<String>,
     pub consent: Option<String>,
     pub issuer: Option<Issuer>,
@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn test_manage_name_id_request_with_new_id() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let req = ManageNameIdRequestRef {
             id: "_mni_req_1",
             version: SamlVersion::V2_0,
@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn test_manage_name_id_request_terminate() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let req = ManageNameIdRequestRef {
             id: "_mni_req_2",
             version: SamlVersion::V2_0,
@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn test_manage_name_id_response_ref_to_owned() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let resp = ManageNameIdResponseRef {
             id: "_mni_resp_1",
             version: SamlVersion::V2_0,

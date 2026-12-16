@@ -3,7 +3,7 @@
 // Handles NotBefore/NotOnOrAfter, OneTimeUse, and ProxyRestriction conditions.
 // Time comparisons use clock skew tolerance from E92.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::core::assertion::conditions::{Conditions, ConditionsRef};
 
@@ -15,7 +15,7 @@ use crate::security::error::ValidationCheck;
 /// Returns a list of validation checks for these conditions.
 pub fn validate_time_conditions(
     conditions: &Conditions,
-    now: DateTime<Utc>,
+    now: Timestamp,
     clock_skew_seconds: u64,
 ) -> Vec<ValidationCheck> {
     let mut checks = Vec::new();
@@ -62,7 +62,7 @@ pub fn validate_time_conditions(
 /// Validate the time-based conditions on borrowed Conditions.
 pub fn validate_time_conditions_ref(
     conditions: &ConditionsRef<'_>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     clock_skew_seconds: u64,
 ) -> Vec<ValidationCheck> {
     let mut checks = Vec::new();
@@ -148,14 +148,14 @@ pub fn check_proxy_restriction(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
 
     #[test]
     fn test_valid_time_conditions() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let conditions = Conditions {
-            not_before: Some(now - TimeDelta::seconds(60)),
-            not_on_or_after: Some(now + TimeDelta::seconds(300)),
+            not_before: Some(now - SignedDuration::from_secs(60)),
+            not_on_or_after: Some(now + SignedDuration::from_secs(300)),
             audience_restrictions: vec![],
             one_time_use: false,
             proxy_restriction: None,
@@ -166,9 +166,9 @@ mod tests {
 
     #[test]
     fn test_not_before_failed() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let conditions = Conditions {
-            not_before: Some(now + TimeDelta::seconds(300)), // 5 min in future
+            not_before: Some(now + SignedDuration::from_secs(300)), // 5 min in future
             not_on_or_after: None,
             audience_restrictions: vec![],
             one_time_use: false,
@@ -181,10 +181,10 @@ mod tests {
 
     #[test]
     fn test_not_on_or_after_expired() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let conditions = Conditions {
             not_before: None,
-            not_on_or_after: Some(now - TimeDelta::seconds(300)), // 5 min ago
+            not_on_or_after: Some(now - SignedDuration::from_secs(300)), // 5 min ago
             audience_restrictions: vec![],
             one_time_use: false,
             proxy_restriction: None,
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn test_no_time_conditions() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let conditions = Conditions {
             not_before: None,
             not_on_or_after: None,
@@ -234,10 +234,10 @@ mod tests {
 
     #[test]
     fn test_ref_time_conditions() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let conditions = ConditionsRef {
-            not_before: Some(now - TimeDelta::seconds(60)),
-            not_on_or_after: Some(now + TimeDelta::seconds(300)),
+            not_before: Some(now - SignedDuration::from_secs(60)),
+            not_on_or_after: Some(now + SignedDuration::from_secs(300)),
             audience_restrictions: vec![],
             one_time_use: false,
             proxy_restriction: None,

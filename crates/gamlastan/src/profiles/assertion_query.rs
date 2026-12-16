@@ -8,7 +8,7 @@
 // - AuthzDecisionQuery: Query for authorization decisions
 // - AssertionIDRequest: Retrieve assertions by ID
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 use crate::core::assertion::attribute::Attribute;
 use crate::core::assertion::authz::Action;
@@ -35,7 +35,7 @@ pub fn create_authn_query(
     AuthnQuery {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: destination.map(|s| s.to_string()),
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),
@@ -61,7 +61,7 @@ pub fn create_attribute_query(
     AttributeQuery {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: destination.map(|s| s.to_string()),
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),
@@ -85,7 +85,7 @@ pub fn create_authz_decision_query(
     AuthzDecisionQuery {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: destination.map(|s| s.to_string()),
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),
@@ -109,7 +109,7 @@ pub fn create_assertion_id_request(
     AssertionIdRequest {
         id: SamlId::generate().as_str().to_string(),
         version: SamlVersion::V2_0,
-        issue_instant: Utc::now(),
+        issue_instant: Timestamp::now(),
         destination: destination.map(|s| s.to_string()),
         consent: None,
         issuer: Some(Issuer::entity(entity_id)),
@@ -250,7 +250,7 @@ mod tests {
             base: crate::core::protocol::response::ResponseBase {
                 id: "_resp1".to_string(),
                 version: SamlVersion::V2_0,
-                issue_instant: Utc::now(),
+                issue_instant: Timestamp::now(),
                 destination: None,
                 consent: None,
                 issuer: None,
@@ -273,7 +273,7 @@ mod tests {
             base: crate::core::protocol::response::ResponseBase {
                 id: "_resp1".to_string(),
                 version: SamlVersion::V2_0,
-                issue_instant: Utc::now(),
+                issue_instant: Timestamp::now(),
                 destination: None,
                 consent: None,
                 issuer: None,
