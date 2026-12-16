@@ -117,33 +117,13 @@ latency guarantees. ML-DSA signing also has per-operation variability.
 | SlhDsaSha2_256s | 29792 | 42437 | 958.82 | 888.26 |
 | SlhDsaSha2_256f | 49856 | 70771 | 90.33 | 85.54 |
 
-[Raw measurements](validation/pqc-costs-0.12.0.json) include both aliases,
-compiler version, and the validation lockfile hash. The
-[pyFF interoperability report](validation/pyff-pqc-0.12.0.json) records all
-36 entity/aggregate combinations, each passing in both directions on
-Python 3.15.2, including dynamic and static MDQ verification.
-
 ## Reproduce validation
 
 Public fixture provenance and hashes are in
 `crates/gamlastan/tests/fixtures/pqc/README.md`. Routine Rust tests need no
 sibling checkout or PQ-capable OpenSSL. Run `cargo test --release --workspace`
 for the complete suite; optimized builds substantially reduce SLH-DSA test
-cost. `cargo test --release -p gamlastan --test pqc -- --nocapture` reports
-signature sizes, Redirect URL sizes, individual signing API costs, and
-aggregate test costs (including verification and negative cases).
-
-The bidirectional interoperability harness is `scripts/interop/run_pyff.py`.
-It checks a pinned pyFF revision, uses its frozen `uv.lock`, and records the
-Python version and lock hash. Create a separate detached checkout at the
-revision in the script, run `uv sync --frozen --python 3.15` there, build
-`cargo build --release -p gamlastan-mdq --example pqc_interop`, then run:
-
-```sh
-CHECKOUT/.venv/bin/python scripts/interop/run_pyff.py --pyff CHECKOUT \
-  --binary target/release/examples/pqc_interop
-```
-
-This covers both URI spellings, both signature families, signed entities and
-aggregates in both directions, and dynamic MDQ plus static file/URL modes.
-It never changes pyFF code or dependencies.
+cost. `cargo test --release -p gamlastan --test pqc -- --nocapture` exercises
+all nine parameter sets and both URI spellings across XML and Redirect signing,
+verification, key rollover, metadata roundtrips, and negative context-parameter
+cases, and prints signature sizes, Redirect URL sizes, and signing timings.

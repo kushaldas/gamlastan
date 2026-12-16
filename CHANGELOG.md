@@ -34,8 +34,9 @@ where needed to correct protocol handling.
   eliminating legacy RustCrypto trait duplicates (`digest 0.10`, `cipher 0.4`,
   `rand_core 0.6`, `signature 2.2`, `generic-array 0.14.7`) and aligning audit
   CI with the remaining reviewed exceptions.
-- Add committed PQ fixtures and a pinned, locked pyFF interoperability harness
-  supporting stable Python 3.15. See `docs/post-quantum.md` for migration.
+- Add committed PQ fixtures and integration tests covering all nine
+  ML-DSA/SLH-DSA parameter sets and both URI spellings. See
+  `docs/post-quantum.md` for migration.
 
 ### Added
 
