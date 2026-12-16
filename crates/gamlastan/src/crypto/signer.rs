@@ -347,14 +347,27 @@ impl SamlSigner {
         let root = doc
             .document_element()
             .ok_or_else(|| CryptoError::VerificationFailed("Missing XML root".into()))?;
-        let Some(dsig_ns_id) = doc.resolve_namespace_id(XMLDSIG_NS) else {
-            return Ok(());
+        // `resolve_namespace_id` only returns `Some` for compact documents;
+        // `uppsala::parse` falls back to mutable storage on compact overflow,
+        // so `None` on a non-compact document must NOT be treated as "no
+        // XMLDSig namespace present" — fall back to QName matching instead.
+        let dsig_ns_id = if doc.is_compact() {
+            let Some(id) = doc.resolve_namespace_id(XMLDSIG_NS) else {
+                return Ok(());
+            };
+            Some(id)
+        } else {
+            None
         };
-        let is_dsig = |node: uppsala::NodeId, local_name: &str| {
-            matches!(
+        let is_dsig = |node: uppsala::NodeId, local_name: &str| match dsig_ns_id {
+            Some(id) => matches!(
                 doc.element_ns_id_and_local(node),
-                Some((ns, _, local)) if ns == dsig_ns_id && local == local_name
-            )
+                Some((ns, _, local)) if ns == id && local == local_name
+            ),
+            None => matches!(
+                doc.element_qname_parts(node),
+                Some((Some(ns), _, local)) if ns == XMLDSIG_NS && local == local_name
+            ),
         };
         // Locate the first `<ds:Signature>` in document order without
         // materializing `NodeData` caches across unrelated payload elements.
@@ -445,6 +458,9 @@ impl SamlSigner {
         let Some(wrap_root) = sig_doc.document_element() else {
             return Ok(None);
         };
+        // If `sig_doc` lacks XMLDSig or fell back to mutable storage on compact
+        // overflow, decline streaming so the caller runs `preflight_template_dom`
+        // and DOM signing (which handle both compact and mutable documents).
         let Some(dsig_ns_id) = sig_doc.resolve_namespace_id(XMLDSIG_NS) else {
             return Ok(None);
         };
@@ -1184,5 +1200,119 @@ mod tests {
             .verify_enveloped(&signed_extra_ns)
             .unwrap()
             .is_valid());
+    }
+
+    /// Regression test for PR #101 review comment #5: `uppsala::parse` falls
+    /// back to mutable (non-compact) storage when an input overflows compact
+    /// bounds (for example an XML element name longer than `u16::MAX` bytes).
+    /// On a mutable document `resolve_namespace_id` always returns `None`, so
+    /// `preflight_template_dom` must fall back to QName matching instead of
+    /// returning early and skipping signature structure, algorithm, and PQ
+    /// parameter checks.
+    #[test]
+    fn preflight_template_dom_enforces_checks_on_mutable_documents() {
+        // An element name of 65,536 bytes (> u16::MAX) is valid XML 1.0 and
+        // deterministically triggers `uppsala`'s compact-to-mutable fallback.
+        let overflow_tag = "a".repeat(u16::MAX as usize + 1);
+
+        let rsa_signer = SamlSigner::with_hsm_signer(
+            KeysManager::new(),
+            Arc::new(StubSigner(SignatureAlgorithm::RsaPkcs1v15(
+                kryptering::HashAlgorithm::Sha256,
+            ))),
+        );
+
+        let wrap_dom_response = |sig_inner: &str| {
+            format!(
+                r##"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:xmlsec="{xmlsec_pq_ns}" ID="_m1"><samlp:Extensions><{overflow_tag}/></samlp:Extensions>{sig_inner}</samlp:Response>"##,
+                xmlsec_pq_ns = bergshamra_core::ns::XMLSEC_PQ,
+            )
+        };
+
+        // 1. Valid mutable-document template succeeds and genuinely overflows
+        //    compact storage (`!doc.is_compact()`, `resolve_namespace_id == None`).
+        let valid_sig = r##"<ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="#_m1"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature>"##;
+        let valid_xml = wrap_dom_response(valid_sig);
+        let parsed = uppsala::parse(&valid_xml).expect("overflow XML must be valid XML");
+        assert!(
+            !parsed.is_compact(),
+            "test fixture must trigger uppsala mutable fallback"
+        );
+        assert!(parsed.resolve_namespace_id(XMLDSIG_NS).is_none());
+        assert!(rsa_signer.sign_enveloped(&valid_xml).is_ok());
+
+        // 2. Duplicate `<ds:SignedInfo>` must still be rejected on mutable docs.
+        let dup_signed_info = wrap_dom_response(
+            r##"<ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="#_m1"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignedInfo><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/></ds:SignedInfo><ds:SignatureValue/></ds:Signature>"##,
+        );
+        let err = rsa_signer
+            .sign_enveloped(&dup_signed_info)
+            .expect_err("duplicate ds:SignedInfo must fail preflight on mutable doc");
+        assert!(
+            matches!(err, CryptoError::VerificationFailed(ref m) if m.contains("ds:SignedInfo")),
+            "unexpected error: {err:?}"
+        );
+
+        // 3. Duplicate `<ds:SignatureMethod>` must still be rejected on mutable docs.
+        let dup_sig_method = wrap_dom_response(
+            r##"<ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="#_m1"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature>"##,
+        );
+        let err = rsa_signer
+            .sign_enveloped(&dup_sig_method)
+            .expect_err("duplicate ds:SignatureMethod must fail preflight on mutable doc");
+        assert!(
+            matches!(err, CryptoError::VerificationFailed(ref m) if m.contains("ds:SignatureMethod")),
+            "unexpected error: {err:?}"
+        );
+
+        // 4. Mismatched SignatureMethod algorithm must still be rejected on both
+        //    `sign_enveloped` and `sign_enveloped_owned`.
+        let wrong_alg = wrap_dom_response(
+            r##"<ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"/><ds:Reference URI="#_m1"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature>"##,
+        );
+        assert!(matches!(
+            rsa_signer.sign_enveloped(&wrong_alg),
+            Err(CryptoError::UnsupportedAlgorithm(_))
+        ));
+        assert!(matches!(
+            rsa_signer.sign_enveloped_owned(wrong_alg),
+            Err(CryptoError::UnsupportedAlgorithm(_))
+        ));
+
+        // 5. Unsupported PQ signature parameters must still be rejected on mutable docs.
+        let pq_signer = SamlSigner::with_hsm_signer(
+            KeysManager::new(),
+            Arc::new(StubSigner(SignatureAlgorithm::MlDsa(
+                kryptering::MlDsaVariant::MlDsa65,
+            ))),
+        );
+        let ml_dsa_uri = SignatureMethod::MlDsa65.uri();
+        let bad_pq_sig = format!(
+            r##"<ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="{ml_dsa_uri}"><xmlsec:MLDSAContextString>Y29udGV4dA==</xmlsec:MLDSAContextString></ds:SignatureMethod><ds:Reference URI="#_m1"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature>"##
+        );
+        let bad_pq_dom = wrap_dom_response(&bad_pq_sig);
+        let err = pq_signer
+            .sign_enveloped(&bad_pq_dom)
+            .expect_err("non-empty PQ context must fail preflight on mutable doc");
+        assert!(
+            matches!(err, CryptoError::VerificationFailed(ref m) if m.contains("Unsupported PQ signature parameters")),
+            "unexpected error: {err:?}"
+        );
+
+        // 6. Root-level `<ds:Signature>` whose own `<ds:KeyInfo>` triggers
+        //    compact overflow declines streaming (`sig_doc` is mutable) and
+        //    falls back to `preflight_template_dom`, which must still reject
+        //    the unsupported PQ context.
+        let bad_pq_streaming_fallback = format!(
+            r##"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:xmlsec="{xmlsec_pq_ns}" ID="_m2" entityID="https://idp.example.org/m2"><ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="{ml_dsa_uri}"><xmlsec:MLDSAContextString>Y29udGV4dA==</xmlsec:MLDSAContextString></ds:SignatureMethod><ds:Reference URI="#_m2"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/><ds:KeyInfo><{overflow_tag}/></ds:KeyInfo></ds:Signature><md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/></md:EntityDescriptor>"##,
+            xmlsec_pq_ns = bergshamra_core::ns::XMLSEC_PQ,
+        );
+        let err = pq_signer
+            .sign_enveloped(&bad_pq_streaming_fallback)
+            .expect_err("compact overflow inside ds:Signature must still fail preflight");
+        assert!(
+            matches!(err, CryptoError::VerificationFailed(ref m) if m.contains("Unsupported PQ signature parameters")),
+            "unexpected error: {err:?}"
+        );
     }
 }

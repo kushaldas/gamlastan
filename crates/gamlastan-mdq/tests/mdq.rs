@@ -1060,3 +1060,58 @@ async fn get_shared_static_mode_reuses_arc_and_enforces_expiry() {
         .unwrap_err();
     assert!(matches!(err, MdqError::Metadata(MetadataError::Expired(_))));
 }
+
+/// Regression test: an `md:EntitiesDescriptor` aggregate that triggers
+/// `uppsala`'s compact-to-mutable DOM fallback (where `resolve_namespace_id`
+/// returns `None`) must still detect `<ds:Signature>`, verify the aggregate
+/// signature, and select the requested `EntityDescriptor` via QName matching.
+#[tokio::test]
+async fn aggregate_verification_and_selection_work_on_mutable_documents() {
+    let overflow_tag = "a".repeat(u16::MAX as usize + 1);
+    let target_id = "https://sp.example.com/mutable-agg";
+    let agg_id = "_mutable_agg_1";
+    let template = signature_template(agg_id, &cert_b64());
+    let unsigned_agg = format!(
+        r#"<?xml version="1.0"?><md:EntitiesDescriptor xmlns:md="{MD_NS}" ID="{agg_id}" Name="urn:test:mutable">{template}<md:Extensions><{overflow_tag}/></md:Extensions>{target}</md:EntitiesDescriptor>"#,
+        target = sp_entity(target_id),
+    );
+    let signed_agg = signer().sign_enveloped(&unsigned_agg).unwrap();
+
+    // Confirm the signed aggregate genuinely parses into mutable storage.
+    let parsed = gamlastan::xml::parse_secure_metadata(&signed_agg).unwrap();
+    assert!(
+        !parsed.is_compact(),
+        "test fixture must trigger uppsala mutable fallback"
+    );
+
+    // 1. Signed aggregate verifies and resolves the requested entity cleanly.
+    let clock = TestClock::new();
+    let fetcher = MockFetcher::serving(&signed_agg);
+    let client = MdqClient::with_fetcher("https://mdq.example.com/", fetcher)
+        .add_signing_cert_pem(SIGN_CERT_PEM.as_bytes())
+        .unwrap()
+        .with_clock(clock.as_fn());
+
+    let entity = client.get(target_id).await.unwrap();
+    assert_eq!(entity.entity_id, target_id);
+
+    // 2. Unsigned aggregate overflowing compact storage must still be rejected
+    //    as `MdqError::Unsigned` (not `MdqError::UnexpectedRoot`).
+    let unsigned_no_sig = format!(
+        r#"<?xml version="1.0"?><md:EntitiesDescriptor xmlns:md="{MD_NS}" ID="{agg_id}" Name="urn:test:mutable"><md:Extensions><{overflow_tag}/></md:Extensions>{target}</md:EntitiesDescriptor>"#,
+        target = sp_entity(target_id),
+    );
+    let unsigned_client = MdqClient::with_fetcher(
+        "https://mdq.example.com/",
+        MockFetcher::serving(&unsigned_no_sig),
+    )
+    .add_signing_cert_pem(SIGN_CERT_PEM.as_bytes())
+    .unwrap()
+    .with_clock(clock.as_fn());
+
+    let err = unsigned_client.get(target_id).await.unwrap_err();
+    assert!(
+        matches!(err, MdqError::Unsigned),
+        "expected MdqError::Unsigned, got {err:?}"
+    );
+}

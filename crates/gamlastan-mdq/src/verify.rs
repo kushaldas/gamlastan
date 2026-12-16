@@ -76,17 +76,32 @@ pub(crate) fn parse_verify_select(
         // locate `requested_entity_id` and deserialize *only* that single
         // matching `EntityDescriptor` instead of all ~10,000 entities in a
         // federation aggregate like eduGAIN.
-        let md_ns_id = doc
-            .resolve_namespace_id(SAML_METADATA_NS)
-            .ok_or(MdqError::UnexpectedRoot)?;
-        let has_signature = doc.resolve_namespace_id(XMLDSIG_NS).is_some_and(|dsig_ns| {
+        let compact = doc.is_compact();
+        let md_ns_id = if compact {
+            Some(
+                doc.resolve_namespace_id(SAML_METADATA_NS)
+                    .ok_or(MdqError::UnexpectedRoot)?,
+            )
+        } else {
+            None
+        };
+        let has_signature = if compact {
+            doc.resolve_namespace_id(XMLDSIG_NS).is_some_and(|dsig_ns| {
+                doc.children_iter(root).any(|child| {
+                    matches!(
+                        doc.element_ns_id_and_local(child),
+                        Some((ns, _, "Signature")) if ns == dsig_ns
+                    )
+                })
+            })
+        } else {
             doc.children_iter(root).any(|child| {
                 matches!(
-                    doc.element_ns_id_and_local(child),
-                    Some((ns, _, "Signature")) if ns == dsig_ns
+                    doc.element_qname_parts(child),
+                    Some((Some(ns), _, "Signature")) if ns == XMLDSIG_NS
                 )
             })
-        });
+        };
         let root_id = doc.get_attribute(root, "ID");
         verify_if_configured(trust, xml, &doc, has_signature, root_id, allow_unverified)?;
         let (entity, agg_cache_duration, agg_valid_until) =
@@ -117,7 +132,7 @@ pub(crate) fn parse_verify_select(
 fn select_entity_in_doc(
     doc: &Document<'_>,
     entities_node: NodeId,
-    md_ns_id: u16,
+    md_ns_id: Option<u16>,
     requested_entity_id: &str,
     inherited_cache_duration: Option<Duration>,
     inherited_valid_until: Option<Timestamp>,
@@ -134,12 +149,16 @@ fn select_entity_in_doc(
     let aggregate_valid_until = combine_valid_until(inherited_valid_until, node_valid_until);
 
     for child in doc.children_iter(entities_node) {
-        let Some((ns_id, _, local)) = doc.element_ns_id_and_local(child) else {
-            continue;
+        let local = match md_ns_id {
+            Some(id) => match doc.element_ns_id_and_local(child) {
+                Some((ns_id, _, local)) if ns_id == id => local,
+                _ => continue,
+            },
+            None => match doc.element_qname_parts(child) {
+                Some((Some(ns), _, local)) if ns == SAML_METADATA_NS => local,
+                _ => continue,
+            },
         };
-        if ns_id != md_ns_id {
-            continue;
-        }
         match local {
             "EntityDescriptor" => {
                 if doc.get_attribute(child, "entityID") == Some(requested_entity_id) {
