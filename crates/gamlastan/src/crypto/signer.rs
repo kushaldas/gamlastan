@@ -243,24 +243,42 @@ impl SamlSigner {
         let root = doc
             .document_element()
             .ok_or_else(|| CryptoError::VerificationFailed("Missing XML root".into()))?;
-        let mut pending = vec![root];
-        while let Some(node) = pending.pop() {
-            if let Some(element) = doc.element(node) {
-                if element.name.local_name == "SignatureMethod"
+        let is_dsig = |node, local_name| {
+            doc.element(node).is_some_and(|element| {
+                element.name.local_name == local_name
                     && element.name.namespace_uri.as_deref()
                         == Some("http://www.w3.org/2000/09/xmldsig#")
-                {
-                    let uri = element.get_attribute("Algorithm").ok_or_else(|| {
-                        CryptoError::UnsupportedAlgorithm(
-                            "Missing SignatureMethod Algorithm".into(),
-                        )
-                    })?;
-                    self.validate_signature_method(uri)?;
-                    super::verifier::validate_pq_parameters(&doc, node, uri)?;
-                    break;
+            })
+        };
+        if let Some(signature) = std::iter::once(root)
+            .chain(doc.descendants(root))
+            .find(|&node| is_dsig(node, "Signature"))
+        {
+            let mut method = signature;
+            for local_name in ["SignedInfo", "SignatureMethod"] {
+                let mut children = doc
+                    .children_iter(method)
+                    .filter(|&child| is_dsig(child, local_name));
+                let child = children.next().ok_or_else(|| {
+                    CryptoError::VerificationFailed(format!(
+                        "Expected exactly one direct ds:{local_name} child"
+                    ))
+                })?;
+                if children.next().is_some() {
+                    return Err(CryptoError::VerificationFailed(format!(
+                        "Expected exactly one direct ds:{local_name} child"
+                    )));
                 }
+                method = child;
             }
-            pending.extend(doc.children(node).into_iter().rev());
+            let uri = doc
+                .element(method)
+                .and_then(|element| element.get_attribute("Algorithm"))
+                .ok_or_else(|| {
+                    CryptoError::UnsupportedAlgorithm("Missing SignatureMethod Algorithm".into())
+                })?;
+            self.validate_signature_method(uri)?;
+            super::verifier::validate_pq_parameters(&doc, method, uri)?;
         }
         let mut manager = KeysManager::new();
         if self.hsm_signer.is_none() {
@@ -372,6 +390,122 @@ mod tests {
         assert_eq!(
             signer.signature_method_uri_for(None).unwrap(),
             SignatureMethod::RsaSha256.uri()
+        );
+    }
+
+    struct StubSigner(SignatureAlgorithm);
+
+    impl Signer for StubSigner {
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.0
+        }
+        fn sign(&self, _data: &[u8]) -> kryptering::Result<Vec<u8>> {
+            Ok(vec![0u8; 64])
+        }
+    }
+
+    #[test]
+    fn sign_enveloped_validates_target_signature_method_not_extension_decoy() {
+        let rsa_signer = SamlSigner::with_hsm_signer(
+            KeysManager::new(),
+            Arc::new(StubSigner(SignatureAlgorithm::RsaPkcs1v15(
+                kryptering::HashAlgorithm::Sha256,
+            ))),
+        );
+
+        // An earlier ds:SignatureMethod in an extension with a different algorithm
+        // must not cause preflight to reject a valid target ds:Signature.
+        let valid_with_extension_decoy = r##"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_1">
+  <samlp:Extensions>
+    <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"/>
+  </samlp:Extensions>
+  <ds:Signature>
+    <ds:SignedInfo>
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+      <ds:Reference URI="#_1">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestValue/>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue/>
+  </ds:Signature>
+</samlp:Response>"##;
+        assert!(rsa_signer
+            .sign_enveloped(valid_with_extension_decoy)
+            .is_ok());
+
+        // Conversely, a decoy valid ds:SignatureMethod in an extension must not
+        // mask an incompatible algorithm on the target ds:Signature.
+        let invalid_target_behind_decoy = r##"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_1">
+  <samlp:Extensions>
+    <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+  </samlp:Extensions>
+  <ds:Signature>
+    <ds:SignedInfo>
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"/>
+      <ds:Reference URI="#_1">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestValue/>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue/>
+  </ds:Signature>
+</samlp:Response>"##;
+        assert!(matches!(
+            rsa_signer.sign_enveloped(invalid_target_behind_decoy),
+            Err(CryptoError::UnsupportedAlgorithm(_))
+        ));
+
+        // And a decoy ds:SignatureMethod must not mask unsupported PQ parameters
+        // on the target ds:Signature.
+        let pq_signer = SamlSigner::with_hsm_signer(
+            KeysManager::new(),
+            Arc::new(StubSigner(SignatureAlgorithm::MlDsa(
+                kryptering::MlDsaVariant::MlDsa65,
+            ))),
+        );
+        let ml_dsa_uri = SignatureMethod::MlDsa65.uri();
+        let xmlsec_pq_ns = bergshamra_core::ns::XMLSEC_PQ;
+        let pq_with_context_behind_decoy = format!(
+            r##"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:xmlsec="{xmlsec_pq_ns}" ID="_1">
+  <samlp:Extensions>
+    <ds:SignatureMethod Algorithm="{ml_dsa_uri}"/>
+  </samlp:Extensions>
+  <ds:Signature>
+    <ds:SignedInfo>
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+      <ds:SignatureMethod Algorithm="{ml_dsa_uri}">
+        <xmlsec:MLDSAContextString>Y29udGV4dA==</xmlsec:MLDSAContextString>
+      </ds:SignatureMethod>
+      <ds:Reference URI="#_1">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestValue/>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue/>
+  </ds:Signature>
+</samlp:Response>"##
+        );
+        let err = pq_signer
+            .sign_enveloped(&pq_with_context_behind_decoy)
+            .unwrap_err();
+        assert!(
+            matches!(err, CryptoError::VerificationFailed(ref msg) if msg.contains("Unsupported PQ signature parameters")),
+            "unexpected error: {err:?}"
         );
     }
 }
